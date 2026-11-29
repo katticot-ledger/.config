@@ -1,0 +1,42 @@
+#!/bin/sh
+# stub rex for rex-agentd tests. Fixtures in $REX_FIXTURE:
+#   ls.json                      -> `ls --json`
+#   win_<sid>.json               -> `window ls -s <sid> --json`
+#   blocks_<sid>.json            -> `block ls -s <sid> --json`
+#   proc_<sid>_<block>.json      -> `block call -s <sid> -b <block> process`
+# Every send/send-key is appended to $REX_FIXTURE/sent.log.
+fix=${REX_FIXTURE:?REX_FIXTURE not set}
+# race-test hook: delay on layout scans so a concurrent writer lands mid-pass
+[ -n "$REX_STUB_LS_SLEEP" ] && sleep "$REX_STUB_LS_SLEEP"
+printf '%s\n' "$*" >> "$fix/calls.log"
+case "$*" in
+    *events\ --json*)
+        # dispatcher tests: replay canned events then EOF
+        if [ -n "${REX_STUB_EVENTS_FILE:-}" ]; then cat "$REX_STUB_EVENTS_FILE"; exit 0; fi
+        sleep 300 ;;  # never let a real consumer spin here
+esac
+case "$1 $2 $3" in
+    "--autostart=false ls --json"|"ls --json")
+        cat "$fix/ls.json" 2>/dev/null || echo '{"sessions":[]}'
+        exit 0 ;;
+esac
+case "$1 $2 $3 $4" in
+    "--autostart=false window ls -s")
+        cat "$fix/win_$5.json" 2>/dev/null || echo '{"windows":[]}'
+        exit 0 ;;
+    "--autostart=false block ls -s")
+        cat "$fix/blocks_$5.json" 2>/dev/null || echo '{"blocks":[]}'
+        exit 0 ;;
+    "--autostart=false block call -s")
+        # $5=sid $7=block $8=verb
+        case "$8" in
+            process)        cat "$fix/proc_${5}_${7}.json" 2>/dev/null || echo '{}' ;;
+            program_status) echo '{"records":[]}' ;;
+            *) echo '{}' ;;
+        esac
+        exit 0 ;;
+    "--autostart=false send -s"|"--autostart=false send-key -s")
+        echo "SENT $*" >> "$fix/sent.log"; exit 0 ;;
+esac
+echo "stub-rex: unhandled: $*" >&2
+exit 1

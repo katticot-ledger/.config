@@ -29,6 +29,10 @@ if not c:
 print(str(c).removeprefix("file://"))' 2>/dev/null)
 [ -n "$cwd" ] || cwd=$PWD
 cwd=$(cd -- "$cwd" 2>/dev/null && pwd -P) || cwd=$PWD
+# the spool record is pipe-framed: a literal '|' in the cwd would split it
+# into wrong fields at the reader (and the entry would die as malformed).
+# Sanitize at the writer — the same rule pin_upsert applies to the DB.
+cwd=$(printf '%s' "$cwd" | tr '|' '_')
 
 # Walk ancestors for a terminal: the hook itself has none (tty = '??').
 pid=$$
@@ -61,13 +65,14 @@ if [ -z "$tty" ]; then
     tp=$(printf '%s' "$input" | /usr/bin/python3 -c 'import json,sys
 print(json.load(sys.stdin).get("transcript_path") or "")' 2>/dev/null)
     [ -n "$tp" ] || exit 0
-    mkdir -p "$HOME/.local/state/rex-agents" 2>/dev/null
+    # same override as rex-agentd, so isolated tests can redirect the spool
+    spool_dir=${REX_AGENTS_STATE:-$HOME/.local/state/rex-agents}
+    mkdir -p "$spool_dir" 2>/dev/null
     printf '%s|%s|%s|%s|%s\n' "$agent" "$sid" "$cwd" "$tp" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        >> "$HOME/.local/state/rex-agents/announcements.log" 2>/dev/null
+        >> "$spool_dir/announcements.log" 2>/dev/null
     exit 0
 fi
 
 msg=$(printf 'session_id=%s cwd=%s' "$sid" "$cwd" | base64)
 printf '\033]7501;state=idle:id=%s/session:app=%s:msg=%s\033\\' "$agent" "$agent" "$msg" > "/dev/$tty" 2>/dev/null
 exit 0
-printf '%s invoked agent=%s\n' "$(date -u +%H:%M:%S)" "$agent" >> /tmp/announce-invocations.log

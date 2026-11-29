@@ -57,7 +57,9 @@ def classify:
       . + {kind: "S", key: ($u | sub("/[^/]+$"; ""))}
     else . + {kind: "X", key: $u} end;
 def category:
-  if test("^viking://resources/youtube/processed/") then (split("/")[5] // "video") else "" end;
+  if test("^viking://resources/(refs/)?youtube/processed/") then
+    (split("/") | index("processed") as $i | .[$i + 1] // "video")
+  else "" end;
 def items:
   fromjson? // empty | select(.ok == true) | .result
   | ((.resources // []) + (.memories // []) + (.skills // []))[]
@@ -133,7 +135,10 @@ strip_front_matter() { awk 'NR == 1 && /^---$/ { fm = 1; next } fm && /^---$/ { 
 # $1 row URI (summary or transcript part, may be empty)  $2 row dir key
 yt_url() {
 	uri=$1 dir=$2
-	case $dir in viking://resources/youtube/processed/*) ;; *) return 1 ;; esac
+	case $dir in
+	viking://resources/refs/youtube/processed/* | viking://resources/youtube/processed/*) ;;
+	*) return 1 ;;
+	esac
 	case $uri in
 	*_4more_*.md) s=$uri ;;
 	*Full_Transcript_[0-9]*.md) s=$(summary_of "$(dirname "$dir")") ;;
