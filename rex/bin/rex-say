@@ -77,4 +77,8 @@ if [ $have_target -eq 0 ]; then echo "failed: no target: rex-say BLOCK ..." >&2;
 args=("block=$target" "${args[@]}")
 if [ $have_text -eq 1 ]; then args+=("text=$text"); fi
 
-exec rex do "$dir/rex-say.lua" "${args[@]}"
+# Detached callers (server-spawned scripts) run without a PATH, so never
+# rely on bare `rex` here.
+rex_bin="$(command -v rex 2>/dev/null || true)"
+[ -n "$rex_bin" ] || rex_bin="$HOME/.local/bin/rex"
+exec "$rex_bin" do "$dir/rex-say.lua" "${args[@]}"

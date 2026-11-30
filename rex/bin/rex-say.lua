@@ -131,7 +131,10 @@ end
 local PLACEHOLDER = {
   codex = { "ask codex to do anything" },
   opencode = { "^ask anything%.%.%." }, -- 'Ask anything... "Fix broken tests"'
-
+  -- agy paints its current mode with hints into the input line, e.g.
+  -- "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)".
+  -- Matched AFTER the "> " prompt glyph is stripped, so anchor at the tail.
+  agy = { "shift%+tab to cycle" },
 }
 local HEAVY_BORDER = "\226\148\131" -- ┃, opencode's input border
 
