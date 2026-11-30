@@ -1,126 +1,130 @@
-# Rex Agent Auto-Resume Architecture
+# Rex Agent Auto-Resume Architecture (Native Lua Subsystem)
 
 Interactive visual architecture diagram: **[`AGENT_RESUME.html`](AGENT_RESUME.html)**.
 
-This document describes the auto-resume system for AI coding agents (`claude`, `codex`, `pi`, `antigravity`) running inside Rex multiplexer panes.
+This document details the native Lua auto-resume subsystem for AI coding agents (`claude`, `codex`, `pi`, `agy`, `opencode`) running inside Rex multiplexer panes.
 
 ---
 
-## 1. Overview & Components
+## 1. Overview & Vim-Style Plugin Layout
 
-The resume subsystem consists of three components:
+The resume subsystem is built as a pure Lua plugin conforming to standard Vim/Neovim directory conventions under `~/.config/rex/`:
 
-1. **[`init.lua`](init.lua)**:
-   - Evaluated by Rex on server startup and on config reload (`ctrl+b shift+r`).
-   - Spawns `rex-agentd` detached (`rex.exec.start(..., {detach = true})`).
-   - On config reload, signals a running daemon using `kill -HUP <pid>` via `rex.exec` so that existing agents are immediately re-scanned without duplicate daemon processes.
+```
+~/.config/rex/
+├── init.lua                   # Rex config entrypoint (loads & initializes plugins)
+├── lua/
+│   └── rex_agents/            # Modular native Lua package
+│       ├── init.lua           # Plugin entry point: setup(opts) & public actions
+│       ├── config.lua         # Strict schema validation & allow_live_db guard
+│       ├── log.lua            # Synchronous append-only logger
+│       ├── store.lua          # SQLite interface via rex.exec ('sqlite3' CLI)
+│       ├── lock.lua           # Shlock mutex, atomic takeover & PID validation
+│       ├── supervisor.lua     # Detached daemon supervisor with restart throttling
+│       ├── snapshot.lua       # Rex API window/block/layer inspection
+│       ├── args.lua           # Live process argument detection
+│       ├── agents.lua         # Exact resume command templates for all 5 agents
+│       ├── pins.lua           # Pin state planning & context updates
+│       ├── rekey.lua          # Ambiguity-aware CAS rekey planner
+│       ├── discover.lua       # Exact transcript matching & readonly SQLite snapshots
+│       ├── prune.lua          # 120s restore completion barrier & 2-pass hysteresis
+│       ├── reconcile.lua      # Full reconcile pipeline (dry_run default)
+│       ├── resume.lua         # Resume planner with 60s SQLite UTC guard
+│       ├── events.lua         # Rex event subscriptions
+│       ├── fallback.lua       # Fallback discovery with atomic pin_claim steal
+│       ├── spool.lua          # Non-TTY background spool reader with carry-back
+│       ├── quit.lua           # Client-quit detection & fail-closed snapshots
+│       ├── watchdog.lua       # End-to-end canary event stream health check
+│       └── daemon.lua         # Main loop orchestrator
+└── parked/                    # Deprecated components preserved for rollback
+    ├── rex-agentd             # Legacy Bash daemon (chmod a-x)
+    └── PARKED.md              # Emergency unpark and rollback instructions
+```
 
-2. **[`bin/rex-agentd`](bin/rex-agentd)**:
-   - Background daemon managing persistence, lifecycle events, and resume injections.
-   - Maintains SQLite pin store at `~/.config/rex-agents/pins.db` (WAL mode).
-   - Re-keys pins across Rex server restarts and machine reboots.
-   - Watches Rex event stream (`rex events --all`) for close/destroy events.
-   - Runs a 30-second fallback scanner (`fallback_watch`) that matches unannounced agent panes against on-disk transcripts.
+### Configuration Wiring (`~/.config/rex/init.lua`)
+The plugin is wired cleanly in `init.lua` without subprocess shells:
+```lua
+package.path = os.getenv("HOME") .. "/.config/rex/lua/?.lua;"
+            .. os.getenv("HOME") .. "/.config/rex/lua/?/init.lua;"
+            .. package.path
 
-3. **[`bin/rex-agent-announce`](bin/rex-agent-announce)**:
-   - Harness hook (`SessionStart` for Claude/Codex, `PreInvocation` for Antigravity).
-   - Emits an `OSC 7501` terminal escape sequence containing `session_id` and `cwd` directly to the pane's `/dev/tty...`.
+require("rex_agents").setup({
+  root = os.getenv("HOME") .. "/.config/rex",
+  allow_live_db = true,
+  daemon = true,
+})
+```
 
 ---
 
-## 2. Pin Store Schema (`pins.db`)
+## 2. Core Subsystems & Safety Guarantees
 
-Stored at `~/.config/rex-agents/pins.db`:
+### A. Daemon Supervisor (`supervisor.lua` & `lock.lua`)
+- Runs detached in the background without holding Rex config load threads.
+- Enforces a bounded restart policy: maximum 5 restarts within a 10-minute sliding window before pausing.
+- Mutex coordination uses atomic `shlock` file locks.
+- Stale process validation verifies process identity before sending signals (`kill -0` / PID reuse checks).
+
+### B. Atomic CAS Rekeying (`rekey.lua` & `store.lua`)
+- Rex server restarts and OS reboots assign new block UUIDs to panes.
+- When re-keying pins from old block IDs to new block IDs, the system executes atomic Compare-And-Swap (CAS) batches under SQLite `BEGIN IMMEDIATE` transactions.
+- Ambiguity detection automatically skips re-keying if multiple panes share the same `(session, window, cwd)` or pane index collision, preventing cross-wiring.
+
+### C. 60-Second UTC Guard & 120-Second Restore Barrier (`resume.lua` & `prune.lua`)
+- Injections enforce a strict 60-second SQLite UTC cooldown window on every pin to prevent rapid re-triggering or duplicate agent launches.
+- Pruning requires a 120-second restore completion barrier and 2-pass hysteresis. Unresolved pins are preserved indefinitely during recovery phases.
+
+### D. Zero Input-Buffer Injection
+- Resumes execute exclusively via clean shell exec or configured hook spawns (`claude`, `codex`, `pi`, `agy`, `opencode`).
+- Never sends blind text, Return, Ctrl+C, or Ctrl+U into unknown terminal input buffers.
+
+### E. Parked Legacy Bash Daemon
+- Legacy Bash daemon (`rex-agentd`) has been retired into `~/.config/rex/parked/` with execution bits stripped (`chmod a-x`).
+- See [`~/.config/rex/parked/PARKED.md`](parked/PARKED.md) for step-by-step unpark instructions if rollback is ever necessary.
+
+---
+
+## 3. Database Schema (`pins.db`)
+
+Active pin state resides at `~/.config/rex-agents/pins.db` (WAL mode):
 
 ```sql
 CREATE TABLE pins(
-  block_id TEXT PRIMARY KEY,       -- Current Rex block UUID (e.g. block:01a1bc5d-...)
-  agent TEXT NOT NULL,             -- claude | codex | pi | antigravity
+  block_id TEXT PRIMARY KEY,       -- Active Rex block UUID (e.g. block:01a1bc5d-...)
+  agent TEXT NOT NULL,             -- claude | codex | pi | agy | opencode
   session_id TEXT NOT NULL,        -- Harness session UUID / conversation ID
   cwd TEXT NOT NULL,               -- Working directory of the agent
   rex_session_id TEXT NOT NULL,    -- Rex session ID (e.g. session:01a1bc5c-...)
   extra_args TEXT NOT NULL DEFAULT '', -- Launch flags (--dangerously-skip-permissions, YOLO, etc.)
-  session_label TEXT NOT NULL DEFAULT '', -- Rex session label (e.g. openrig-seats)
+  session_label TEXT NOT NULL DEFAULT '', -- Rex session label
   window_label TEXT NOT NULL DEFAULT '',  -- Rex window/tab label
-  pane_index INTEGER NOT NULL DEFAULT -1, -- Pane index inside the window layout
+  pane_index INTEGER NOT NULL DEFAULT -1, -- Pane index inside window layout
   updated_at TEXT DEFAULT (datetime('now'))
 );
 ```
 
 ---
 
-## 3. How Auto-Resume Works Across Reboots & Restarts
+## 4. Operational Diagnostics
 
-### Why Old Systems Failed
-Previously, pins were keyed solely by Rex `block_id`. When Rex restarted or macOS rebooted, Rex created fresh windows and generated brand-new block UUIDs. The daemon saw the old block IDs missing from Rex's alive list and ran `pin_prune`, permanently wiping saved agent sessions.
-
-### Current Restart-Proof Design
-1. **Layout & Context Persistence**:
-   - Every pin records `(session_label, window_label, pane_index, cwd)`.
-2. **Reconciliation (`resume_all`)**:
-   - When Rex starts up, restored panes open as empty login shells (`fish`, `zsh`, `bash`).
-   - If an existing pin's `block_id` is missing from the live session, `rex-agentd` searches for an empty shell in the **same session and window** matching `pane_index` (or matching `cwd`).
-   - It re-keys the database record to the new `block_id`.
-3. **Command Injection**:
-   - Once verified as an `empty_shell` (no active foreground process and no status records), `rex-agentd` sends the resume command:
-     - **Claude**: `cd -- '<cwd>' && exec claude --resume '<session_id>' <flags>`
-     - **Codex**: `cd -- '<cwd>' && exec codex resume '<session_id>' <flags>`
-     - **Pi**: `cd -- '<cwd>' && exec pi --session '<session_id>' <flags>`
-     - **Antigravity**: `cd -- '<cwd>' && exec agy --conversation '<session_id>' <flags>`
-4. **Pruning Safeguards**:
-   - Pins are **never** deleted simply because a `block_id` changed.
-   - A pin is deleted only when Rex explicitly emits a `session_destroyed` or `block_closed` event.
-
----
-
-## 4. Fallback Discovery (No-Hook & Detached Panes)
-
-When an agent harness runs inside a background service (e.g. Codex app-server), the hook subprocess has no controlling terminal (`tty = '??'`) and cannot print the `OSC 7501` escape sequence into Rex.
-
-`rex-agentd` handles this automatically:
-- Every 30 seconds, `fallback_watch` inspects Rex panes running an agent process (`claude`, `codex`, `pi`, `agy`) that lack an active pin.
-- It scans the agent's local transcript indexes on disk:
-  - **Claude**: `~/.claude/projects/` & session logs
-  - **Codex**: `~/.codex/sessions/`
-  - **Pi**: `~/.pi/agent/sessions/`
-  - **Antigravity**: `~/.gemini/antigravity-cli/conversations/`
-- It matches the newest session for that pane's `cwd` and creates the pin automatically.
-- To prevent cross-wiring, if multiple panes share the same `cwd`, sessions already assigned to another pane are excluded.
-
----
-
-## 5. Reload & Signals
-
-- **Config Reload**:
-  Pressing `ctrl+b shift+r` or running `rex config reload` runs `init.lua`.
-  `init.lua` reads `~/.local/state/rex-agents/agentd.lock` and sends `kill -HUP <pid>` to the live daemon.
-- **SIGHUP Handler**:
-  On `SIGHUP`, the daemon interrupts its event wait and immediately executes `resume_all()` to revive any empty panes.
-- **Control FIFO**:
-  Writing to `~/.local/state/rex-agents/agentd.fifo` (e.g. `echo reload > ~/.local/state/rex-agents/agentd.fifo`) also triggers an instant resume pass.
-
----
-
-## 6. Troubleshooting & Diagnostics
-
-### View Active Pins
+### Inspect Active Pins
 ```sh
-sqlite3 -header -column ~/.config/rex-agents/pins.db "SELECT block_id, agent, session_id, cwd, session_label, window_label FROM pins;"
+sqlite3 -header -column ~/.config/rex-agents/pins.db \
+  "SELECT block_id, agent, session_id, cwd, session_label, window_label FROM pins;"
 ```
 
-### View Daemon Logs
+### View Supervisor & Daemon Logs
 ```sh
 tail -n 50 ~/.local/state/rex-agents/agentd.log
 ```
 
-### View Event History
+### Check Recent Lifecycle Events
 ```sh
-sqlite3 -header -column ~/.config/rex-agents/pins.db "SELECT ts, kind, block_id, detail FROM events ORDER BY ts DESC LIMIT 25;"
+sqlite3 -header -column ~/.config/rex-agents/pins.db \
+  "SELECT ts, kind, block_id, detail FROM events ORDER BY ts DESC LIMIT 25;"
 ```
 
-### Force Manual Resume Pass
+### Force Safe Re-Scan
 ```sh
 rex config reload
-# OR
-kill -HUP $(cat ~/.local/state/rex-agents/agentd.lock)
 ```

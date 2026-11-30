@@ -150,6 +150,9 @@ detect_args() {
         *--mode=auto*|*"--mode auto"*) echo "--mode auto" ;;
         esac
         ;;
+    opencode)
+        case "$cmd" in *--auto*) echo "--auto" ;; esac
+        ;;
     esac
     return 0
 }
@@ -181,6 +184,7 @@ resume_cmd() { # agent session_id cwd extra_args -> full command line for the pa
         claude)      printf "cd -- '%s' && exec claude --resume '%s' %s" "$(shq "$3")" "$(shq "$2")" "${4:-}" ;;
         codex)       printf "cd -- '%s' && exec codex resume '%s' %s" "$(shq "$3")" "$(shq "$2")" "${4:-}" ;;
         antigravity) printf "cd -- '%s' && exec agy --conversation '%s' %s" "$(shq "$3")" "$(shq "$2")" "${4:-}" ;;
+        opencode)    printf "cd -- '%s' && exec opencode --session '%s' %s" "$(shq "$3")" "$(shq "$2")" "${4:-}" ;;
         *) return 1 ;;
     esac
 }
@@ -367,6 +371,15 @@ transcript_lookup() {
         sqlite3 -cmd '.timeout 2000' "$home/.gemini/antigravity-cli/conversation_summaries.db" \
             "SELECT conversation_id FROM conversation_summaries WHERE killed = 0 AND instr(workspace_uris, 'file://$(q "$2")\"') > 0 ORDER BY last_modified_time DESC LIMIT 1;" 2>/dev/null
         ;;
+    opencode)
+        # opencode keeps every session in one sqlite db; the session row
+        # records its directory. Top-level only (subagents have parent_id)
+        # and unarchived only (time_archived set = archived).
+        odb=$home/.local/share/opencode/opencode.db
+        [ -f "$odb" ] || return 0
+        sqlite3 -cmd '.timeout 2000' "$odb" \
+            "SELECT id FROM session WHERE directory = '$(q "$2")' AND parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 1;" 2>/dev/null
+        ;;
     esac
     return 0
 }
@@ -421,8 +434,10 @@ reconcile_prune() {
 # the pane has run the agent for 30s without announcing (hook missing or
 # announcement lost). Announced panes always have a pin and are skipped.
 fallback_watch() {
-    seen=""       # "block|epoch" records of unpinned agent panes, first-seen time
-    conflogged="" # "block/sid" pairs already logged as cross-wire conflicts
+    seen=""        # "block|epoch" records of unpinned agent panes, first-seen time
+    conflogged=""  # "block/sid" pairs already logged as cross-wire conflicts
+    known_apps=""  # app client ids connected at the previous quit_watch poll
+    saved_quits="" # app client ids whose quit already saved (dedup)
     while true; do
         sleep 30
         # timer: resolve spooled announcements even when the stream is quiet
@@ -455,6 +470,7 @@ fallback_watch() {
             fi
         fi
         "$REX_BIN" --autostart=false ls >/dev/null 2>&1 || continue
+        quit_watch
         reconcile_prune
         now=$(date +%s)
         # every block alive right now, across all sessions (block ls reports
@@ -469,7 +485,7 @@ fallback_watch() {
             for b in $("$REX_BIN" --autostart=false block ls -s "$s" --json 2>/dev/null | jq -r '.blocks[]?.block_id'); do
                 proc=$("$REX_BIN" --autostart=false block call -s "$s" -b "$b" process 2>/dev/null) || continue
                 argv0=$(printf '%s' "$proc" | jq -r '.foreground.argv0 // empty')
-                case "$argv0" in pi|claude|codex|agy) ;; *) continue ;; esac
+                case "$argv0" in pi|claude|codex|agy|opencode) ;; *) continue ;; esac
                 [ -z "$(pin_get "$b")" ] || continue
                 first=""
                 for rec in $seen; do
@@ -734,7 +750,50 @@ resolve_pending_unlocked() {
 #   block may simply be detached (alive, unplaced). Only these events — or
 #   a whole session missing from the live layout (reconcile_prune) — prove
 #   death.
-agent_from_id() { case "$1" in pi/*) echo pi ;; claude/*) echo claude ;; codex/*) echo codex ;; antigravity/*) echo antigravity ;; *) return 1 ;; esac }
+agent_from_id() { case "$1" in pi/*) echo pi ;; claude/*) echo claude ;; codex/*) echo codex ;; antigravity/*) echo antigravity ;; opencode/*) echo opencode ;; *) return 1 ;; esac }
+
+# save_on_quit <client_id>: a Rex.app client quit. Snapshot the live layout to
+# $state/layout-on-quit.txt (pre-quit map: session|slabel|wlabel|pane_index|block)
+# and refresh every pin's session_label/window_label/pane_index from that same
+# layout, so the post-restart rekey matches the arrangement the user actually
+# had — even if windows were reordered since the pin was created. The server is
+# still up here (only the client left), so rex calls work.
+save_on_quit() {
+    snapf=$state/layout-on-quit.txt
+    if layout_snapshot > "$snapf.tmp" 2>/dev/null; then
+        mv "$snapf.tmp" "$snapf"
+    else
+        rm -f "$snapf.tmp"
+        wlog "WARNING: layout snapshot failed on client quit"
+    fi
+    pin_read_all | while IFS='|' read -r block agent sid cwd rexsid extra slabel wlabel pidx uat; do
+        [ -n "$block" ] && [ -n "$rexsid" ] && pin_attach_context "$block" "$rexsid"
+    done
+    event_log save "$1" "client quit"
+    wlog "saved state on client quit ($1)"
+}
+
+# quit_watch: polled from fallback_watch every 30s. The server "keeps clients
+# for reconnect" on an ungraceful app quit and never emits client_left
+# (verified 2026-11-14: an app quit produced no event; the client record
+# vanished or lingers as connection_state=lost) — so the quit signal is the
+# client LIST: an app client that was connected at the previous poll and is
+# now absent or lost has quit. saved_quits dedups per client id (ids are
+# per-connection uuids; the set is bounded to the last 20).
+quit_watch() {
+    current=$("$REX_BIN" --autostart=false client ls --json 2>/dev/null | jq -r '.clients[]? | select(.info.kind=="app") | [.client_id, (.connection_state // "connected")] | @tsv' 2>/dev/null) || return 0
+    connected_now=$(printf '%s\n' "$current" | awk -F'\t' '$2=="connected"{print $1}')
+    for c in $known_apps; do
+        case " $saved_quits " in *" $c "*) continue ;; esac
+        case " $connected_now " in *" $c "*) ;; *)
+            save_on_quit "$c"
+            saved_quits="$saved_quits $c"
+            ;;
+        esac
+    done
+    saved_quits=$(printf '%s\n' $saved_quits | tail -20 | tr '\n' ' ')
+    known_apps=$connected_now
+}
 
 # consume_stream: the RECORD loop. Runs as a background job so the main shell
 # can wait on it — a trapped SIGHUP interrupts the wait and re-runs RESUME
@@ -769,6 +828,13 @@ consume_stream() {
         # silently disabled this entire dispatcher (no announcement pins, no
         # pruning) — the spool/transcript fallbacks masked it.
         kind=$atype
+        # Server events (client_left/joined, session_destroyed, ...) are flat:
+        # {"type":...,"payload":...} with no .payload.event wrapper. Without
+        # this fallback the dispatcher never saw them — session_destroyed
+        # pruning silently never ran (verified: 0 in the log vs 147 block_closed).
+        if [ -z "$kind" ]; then
+            kind=$(printf '%s' "$line" | jq -r '.type // empty' 2>/dev/null)
+        fi
         case "$kind" in
         block_event)
             name=$(printf '%s' "$line" | jq -r '.payload.event.payload.name // empty' 2>/dev/null)
@@ -798,7 +864,7 @@ consume_stream() {
             process_changed)
                 argv0=$(printf '%s' "$line" | jq -r '.payload.event.payload.payload.foreground.argv0 // empty' 2>/dev/null)
                 case "$argv0" in
-                pi|claude|codex|agy)
+                pi|claude|codex|agy|opencode)
                     case " $noticed " in *" $block "*) ;; *)
                         if [ -z "$(pin_get "$block")" ]; then
                             wlog "NOTICE: $argv0 pane $block has no session announcement (hook missing?)"
@@ -816,6 +882,7 @@ consume_stream() {
             # is not proof of death anymore (restarts re-issue block ids).
             # DELETE + changes() in ONE statement so a busy timeout can never
             # swallow the prune (the event is consumed either way).
+            # Flat server event: session id sits at .payload.session_id.
             dsid=$(printf '%s' "$line" | jq -r '.payload.session_id // empty' 2>/dev/null)
             if [ -n "$dsid" ]; then
                 n=$(sq "DELETE FROM pins WHERE rex_session_id='$(q "$dsid")'; SELECT changes();")

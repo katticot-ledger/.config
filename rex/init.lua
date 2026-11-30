@@ -1,3 +1,5 @@
+package.path = os.getenv("HOME") .. "/.config/rex/lua/?.lua;" .. os.getenv("HOME") .. "/.config/rex/lua/?/init.lua;" .. package.path
+
 -- Rex key bindings migrated from tmux, Herdr and Ghostty.
 -- Sources: ~/.tmux.conf, ~/.config/tmux/tmux.conf (sourced by it),
 -- ~/.config/herdr/config.toml, ~/.config/ghostty/config.
@@ -344,41 +346,15 @@ rex.bind("openrig/escape", "openrig_cancel")
 
 rex.bind("ctrl+b>r", "openrig_picker")
 rex.bind("ctrl+b>c", "rig_cockpit")
-rex.bind("ctrl+b>q", "rig_cockpit")
 
--- rex-agentd autostart: spawn the auto-resume daemon, DETACHED so Rex's
--- context-end reaper cannot kill it (verified: detach=true survives config
--- load, server restarts, and server shutdown). The watcher re-injects pinned
--- agents into restored empty panes, re-keys pins across restarts, reconnects
--- when the server restarts, and holds a lock so this re-spawn on every config
--- (re)load is a no-op while an instance is alive. If it is ever killed, any
--- config reload (ctrl+b shift+r) revives it; when it is alive, the reload
--- SIGHUPs it so it re-runs its resume pass immediately.
-do
-    local home = os.getenv("HOME")
-    -- Signal a live daemon so a config reload re-runs resume_all; verify the
-    -- pid still belongs to rex-agentd (never signal a recycled pid).
-    local f = io.open(home .. "/.local/state/rex-agents/agentd.lock", "r")
-    if f then
-        local pid = f:read("*l")
-        f:close()
-        if pid and pid:match("^%s*%d+%s*$") then
-            -- anchored match: the command must BE a shell running exactly the
-            -- daemon script (a bare substring would also match an editor or a
-            -- `tail -f` on the daemon file with the same recycled pid)
-            pcall(rex.exec, {
-                "/bin/sh", "-c",
-                "ps -p " .. pid .. " -o command= 2>/dev/null | " ..
-                "grep -qE '^(/bin/)?sh .*config/rex/bin/rex-agentd$' && kill -HUP " .. pid
-            })
-        end
-    end
-    local ok, handle = pcall(rex.exec.start,
-        {home .. "/.config/rex/bin/rex-agentd"},
-        {detach = true})
-    rex_agentd_handle = ok and handle or nil
-    if not ok then rex.log("rex-agents watcher spawn failed: " .. tostring(handle)) end
-end
+require("rex_agents").setup({
+  root = os.getenv("HOME") .. "/.config/rex",
+  rex = os.getenv("HOME") .. "/.local/bin/rex",
+  allow_live_db = true,
+  daemon = true,
+  dry_run = false,
+  allow_inject = true,
+})
 
 -- Rename windows via Jev (ctrl+b then shift+j), shown in a floating popup
 rex.action({
@@ -403,3 +379,4 @@ rex.action({
 })
 
 rex.bind("ctrl+b>shift+j", "rename_with_jev")
+
