@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# Plan v5 (B1, B3-B6) tests: barrier, native skip, duplicate pins, pin-event dedupe, exact pi file.
+# Fake `api` only: session/block calls are canned, sqlite3 runs against a temp DB, `rex send` is recorded and
+# never executed, and any other exec fails the run. No live Rex server is touched.
+set -euo pipefail
+REX_BIN="${REX_BIN:-$HOME/.local/bin/rex}"
+ROOT="${HOME}/.config/rex"
+TMPDIR_TEST="$(mktemp -d "${TMPDIR:-/tmp}/rex-resume-tests.XXXXXX")"
+trap 'rm -rf "$TMPDIR_TEST"' EXIT
+
+"$REX_BIN" do - "root=$ROOT" "tmp=$TMPDIR_TEST" << 'EOF'
+local root, tmp = rex.args.root, rex.args.tmp
+package.path = root .. '/lua/?.lua;' .. root .. '/lua/?/init.lua;' .. package.path
+local store = require('rex_agents.store')
+local barrier = require('rex_agents.barrier')
+local native = require('rex_agents.native')
+local spool = require('rex_agents.spool')
+local resume = require('rex_agents.resume')
+local pisession = require('rex_agents.pisession')
+
+local passed, failed = 0, 0
+local function check(name, cond, detail)
+    if cond then passed = passed + 1; print('PASS: ' .. name)
+    else failed = failed + 1; print('FAIL: ' .. name .. (detail ~= nil and (' (' .. tostring(detail) .. ')') or '')) end
+end
+
+-- Fake api. calls[method] = value or function(params). exec: sqlite3 + find pass through, rex send recorded.
+local function fake(calls)
+    local api = {json = rex.json, sent = {}, finds = 0, stray = {}}
+    function api.call(method, params)
+        local key = method
+        if method == 'block.method' then key = 'block.method:' .. params.method .. ':' .. tostring(params.block_id) end
+        local v = calls[key]
+        if v == nil and method == 'block.method' then v = calls['block.method:' .. params.method] end
+        if type(v) == 'function' then return v(params) end
+        return v
+    end
+    function api.exec(argv, opts)
+        if argv[1] == 'sqlite3' or argv[1] == '/bin/mkdir' then return rex.exec(argv, opts) end
+        if argv[1] == '/usr/bin/find' then api.finds = api.finds + 1; return rex.exec(argv, opts) end
+        if argv[4] == 'send' or argv[4] == 'send-key' then api.sent[#api.sent + 1] = table.concat(argv, ' '); return {ok = true} end
+        api.stray[#api.stray + 1] = table.concat(argv, ' ')
+        return {ok = false}
+    end
+    return api
+end
+local n = 0
+local function fresh_db(api)
+    n = n + 1
+    local db = tmp .. '/pins' .. n .. '.db'
+    assert(store.init(api, db))
+    return db
+end
+local function rows_count(api, db, sql)
+    local out = store.run(api, db, sql)
+    return tonumber((out or ''):match('%d+'))
+end
+local SHELL = {foreground = {name = 'fish', pid = 100, argv0 = 'fish'}}
+local NOREC = {records = {}}
+
+-- B3: barrier --------------------------------------------------------------------------------------------------
+do
+    local sessions = {sessions = {{session_id = 's1'}}}
+    local api = fake({['session.list'] = function() return sessions end})
+    local b = barrier.new(1000)
+    check('barrier waits at first poll', barrier.step(b, api, 1000) == 'waiting')
+    check('barrier waits before 3s stable', barrier.step(b, api, 1002) == 'waiting')
+    check('barrier stable after 3s unchanged', barrier.step(b, api, 1003) == 'stable' and b.done and b.stable)
+
+    local i = 0
+    local churn = fake({['session.list'] = function() i = i + 1; return {sessions = {{session_id = 's' .. i}}} end})
+    local c = barrier.new(0)
+    check('churning list keeps waiting', barrier.step(c, churn, 5) == 'waiting')
+    check('churning list capped after 20s', barrier.step(c, churn, 21) == 'capped' and not c.done)
+    check('hard cap releases after 120s, stable=false', barrier.step(c, churn, 121) == 'released' and c.done and c.stable == false)
+
+    local broken = fake({['session.list'] = nil})
+    local d = barrier.new(0)
+    barrier.step(d, broken, 0)
+    check('unreadable list never counts as stable', barrier.step(d, broken, 10) == 'waiting')
+
+    local q = barrier.new(0)
+    barrier.enqueue(q, 'b1', {v = 1}); barrier.enqueue(q, 'b2', {v = 2}); barrier.enqueue(q, 'b1', {v = 3})
+    local drained = barrier.drain(q)
+    check('queue keeps newest per block, arrival order', #drained == 2 and drained[1].v == 3 and drained[2].v == 2)
+    check('drain empties queue', #barrier.drain(q) == 0)
+    local saved = barrier.QUEUE_MAX
+    barrier.QUEUE_MAX = 3
+    local capq = barrier.new(0)
+    for k = 1, 5 do barrier.enqueue(capq, 'b' .. k, {v = k}) end
+    local kept = barrier.drain(capq)
+    barrier.QUEUE_MAX = saved
+    check('queue capped, oldest blocks dropped', #kept == 3 and kept[1].v == 3 and kept[3].v == 5)
+end
+
+-- B4: native check ---------------------------------------------------------------------------------------------
+do
+    local trusted = {records = {{trusted = true, chosen = true, rule = 'claude'}}}
+    local untrusted = {records = {{chosen = true, command = {'pi', '--session', '/x'}}}}
+    check('trusted+chosen is native', native.check(fake({['block.method:program_resume_records'] = trusted}), 's', 'b') == 'native')
+    check('untrusted record is not native', native.check(fake({['block.method:program_resume_records'] = untrusted}), 's', 'b') == 'none')
+    check('empty records list is not native', native.check(fake({['block.method:program_resume_records'] = {records = {}}}), 's', 'b') == 'none')
+    check('bare nil answer is a failure (fails closed for claude)', native.check(fake({}), 's', 'b') == nil
+        and native.skip_reason(fake({}), 's', 'b', 'claude') ~= nil)
+    local erroring = fake({['block.method:program_resume_records'] = function() return nil, 'boom' end})
+    check('call error fails closed for claude', native.skip_reason(erroring, 's', 'b', 'claude') ~= nil)
+    check('call error proceeds for pi', native.skip_reason(erroring, 's', 'b', 'pi') == nil)
+end
+
+-- B4 in resume.plan ----------------------------------------------------------------------------------------------
+do
+    local api = fake({
+        ['block.method:program_resume_records:block:n'] = {records = {{trusted = true, chosen = true}}},
+        ['block.method:program_resume_records:block:e'] = function() return nil, 'down' end,
+        ['block.method:process'] = SHELL, ['block.method:program_status'] = NOREC,
+    })
+    local db = fresh_db(api)
+    local pins = {
+        {block_id = 'block:n', agent = 'codex', session_id = '11111111-1111-1111-1111-111111111111', cwd = '/tmp', extra_args = ''},
+        {block_id = 'block:e', agent = 'claude', session_id = '22222222-2222-2222-2222-222222222222', cwd = '/tmp', extra_args = ''},
+        {block_id = 'block:p', agent = 'pi', session_id = 'abc', cwd = '/tmp', extra_args = ''},
+    }
+    local rows = {{block = 'block:n', session = 's'}, {block = 'block:e', session = 's'}, {block = 'block:p', session = 's'}}
+    local plan = resume.plan(api, db, pins, rows)
+    local by = {}; for _, e in ipairs(plan) do by[e.block] = e end
+    check('plan skips pane Rex resumes natively', by['block:n'].state == 'skipped' and by['block:n'].reason:find('native', 1, true), by['block:n'].reason)
+    check('plan fails closed for claude on check error', by['block:e'].state == 'skipped' and by['block:e'].reason:find('failing closed', 1, true), by['block:e'].reason)
+    check('plan keeps plain pi pane ready', by['block:p'].state == 'ready', by['block:p'].reason)
+end
+
+-- B1 + B6: duplicate pins and pin-event dedupe ------------------------------------------------------------------
+do
+    local live_pi = {foreground = {name = 'node', pid = 7, argv0 = 'pi'}}
+    local api = fake({['block.method:process:block:old'] = live_pi, ['block.method:process:block:gone'] = SHELL})
+    local db = fresh_db(api)
+    local cfg = {db = db, log = tmp .. '/t.log'}
+    local rec = {id = 'pi/session', msg = 'session_id=sess-1 cwd=/tmp'}
+    store.pin_claim(api, db, {block = 'block:old', agent = 'pi', session = 'sess-1', cwd = '/tmp', rex_session = 's'}, false)
+    local rows = {{block = 'block:old', session = 's'}, {block = 'block:new', session = 's'}}
+    local res, why = spool.pin_record(api, cfg, rows, 'block:new', rec, {dry_run = false})
+    check('status record refused when session runs on a live pane', res == nil and tostring(why):find('live pane', 1, true), why)
+    check('no duplicate pin inserted', rows_count(api, db, "SELECT count(*) FROM pins WHERE session_id='sess-1';") == 1)
+
+    -- Old block no longer in the snapshot (gone): the pin moves.
+    local rows2 = {{block = 'block:new', session = 's'}}
+    local res2, why2 = spool.pin_record(api, cfg, rows2, 'block:new', rec, {dry_run = false})
+    check('pin moves off a dead block', res2 == 'pinned', why2)
+    check('dead pin removed, one pin left', rows_count(api, db, "SELECT count(*) FROM pins WHERE session_id='sess-1';") == 1
+        and rows_count(api, db, "SELECT count(*) FROM pins WHERE block_id='block:new';") == 1)
+
+    -- Same status twice: one pin event, updated_at still refreshed.
+    local db2 = fresh_db(api)
+    local cfg2 = {db = db2, log = tmp .. '/t2.log'}
+    local rowsA = {{block = 'block:a', session = 's'}}
+    spool.pin_record(api, cfg2, rowsA, 'block:a', rec, {dry_run = false})
+    store.run(api, db2, "UPDATE pins SET updated_at='2000-01-01 00:00:00';")
+    spool.pin_record(api, cfg2, rowsA, 'block:a', rec, {dry_run = false})
+    check('same status twice writes one pin event', rows_count(api, db2, "SELECT count(*) FROM events WHERE kind='pin';") == 1)
+    check('updated_at refreshed on unchanged pin', rows_count(api, db2, "SELECT count(*) FROM pins WHERE updated_at > '2000-01-01 00:00:00';") == 1)
+    spool.pin_record(api, cfg2, {{block = 'block:a', session = 's2'}}, 'block:a', rec, {dry_run = false})
+    check('rex_session change writes a new pin event', rows_count(api, db2, "SELECT count(*) FROM events WHERE kind='pin';") == 2)
+
+    -- Pane X already pinned to session A; status says X now runs B; B's old pin sits on pane Y, which is a shell.
+    local db3 = fresh_db(api)
+    local cfg3 = {db = db3, log = tmp .. '/t3.log'}
+    store.pin_claim(api, db3, {block = 'block:x', agent = 'pi', session = 'sess-A', cwd = '/tmp', rex_session = 's'}, false)
+    store.pin_claim(api, db3, {block = 'block:gone', agent = 'pi', session = 'sess-B', cwd = '/tmp', rex_session = 's'}, false)
+    local recB = {id = 'pi/session', msg = 'session_id=sess-B cwd=/tmp'}
+    local rows3 = {{block = 'block:x', session = 's'}, {block = 'block:gone', session = 's'}}
+    local res3, why3 = spool.pin_record(api, cfg3, rows3, 'block:x', recB, {dry_run = false})
+    check('session moves onto a pane that already has a pin', res3 == 'pinned', why3)
+    check('pane X now pinned to B', rows_count(api, db3, "SELECT count(*) FROM pins WHERE block_id='block:x' AND session_id='sess-B';") == 1)
+    check('old pin for B on pane Y removed', rows_count(api, db3, "SELECT count(*) FROM pins WHERE block_id='block:gone';") == 0)
+end
+
+-- B5: exact pi session file ---------------------------------------------------------------------------------------
+do
+    local home = tmp .. '/pi'
+    rex.exec({'/bin/mkdir', '-p', home .. '/sessions/--tmp--'})
+    local saved_home = pisession.home
+    pisession.home = function() return home end
+    pisession.cache = {}
+    local api = fake({})
+    local miss = pisession.resolve(api, 'sid-9')
+    check('missing pi file resolves to nil', miss == nil)
+    local path = home .. '/sessions/--tmp--/2026-11-30T00-00-00Z_sid-9.jsonl'
+    local f = assert(io.open(path, 'w')); f:write('{}\n'); f:close()
+    check('file written after a miss is found (misses not cached)', pisession.resolve(api, 'sid-9') == path)
+    local before = api.finds
+    pisession.resolve(api, 'sid-9')
+    check('hit is cached (no second find)', api.finds == before)
+    local moved = home .. '/sessions/--tmp--/moved.jsonl'
+    os.rename(path, moved)
+    check('stale cached path is dropped', pisession.resolve(api, 'sid-9') == nil)
+    os.rename(moved, path)
+
+    -- inject types the exact file command.
+    local iapi = fake({['session.list_blocks'] = {blocks = {{block_id = 'block:p'}}}, ['block.method:process'] = SHELL,
+        ['block.method:program_status'] = NOREC})
+    local db = fresh_db(iapi)
+    local entry = {block = 'block:p', session = 's', agent = 'pi', state = 'ready', command = 'cd -- /tmp && exec pi --session sid-9 ',
+        pin = {agent = 'pi', session_id = 'sid-9', cwd = '/tmp', extra_args = ''}}
+    local out = resume.inject(iapi, {db = db, log = tmp .. '/i.log', rex = 'rex', server = 'x'}, entry, {dry_run = false, allow_inject = true})
+    check('inject sent', out and out.sent, out and out.skipped)
+    check('inject uses exact pi file', iapi.sent[1] and iapi.sent[1]:find(path, 1, true) ~= nil, iapi.sent[1])
+
+    local fapi = fake({['session.list_blocks'] = {blocks = {{block_id = 'block:q'}}}, ['block.method:process'] = SHELL,
+        ['block.method:program_status'] = NOREC})
+    local fdb = fresh_db(fapi)
+    local fentry = {block = 'block:q', session = 's', agent = 'pi', state = 'ready', command = 'cd -- /tmp && exec pi --session nofile ',
+        pin = {agent = 'pi', session_id = 'nofile', cwd = '/tmp', extra_args = ''}}
+    resume.inject(fapi, {db = fdb, log = tmp .. '/i.log', rex = 'rex', server = 'x'}, fentry, {dry_run = false, allow_inject = true})
+    check('inject falls back to id when file missing', fapi.sent[1] and fapi.sent[1]:find('--session nofile', 1, true) ~= nil, fapi.sent[1])
+    pisession.home = saved_home
+end
+
+-- B3: released barrier pass injects nothing ------------------------------------------------------------------------
+do
+    local sapi = fake({})
+    local plan_entry = {block = 'block:z', session = 's', agent = 'pi', state = 'ready', command = 'x'}
+    local orig_plan, orig_reconcile = resume.plan, package.loaded['rex_agents.reconcile']
+    local orig_snapshot, orig_pins = package.loaded['rex_agents.snapshot'], package.loaded['rex_agents.pins']
+    resume.plan = function() return {plan_entry} end
+    package.loaded['rex_agents.reconcile'] = {run = function() return {} end}
+    package.loaded['rex_agents.snapshot'] = {build = function() return {} end}
+    package.loaded['rex_agents.pins'] = {read_all = function() return {} end}
+    local result = resume.pass(sapi, {db = tmp .. '/x.db', log = tmp .. '/p.log'}, {dry_run = false, allow_inject = true, skip_inject = true})
+    resume.plan = orig_plan
+    package.loaded['rex_agents.reconcile'], package.loaded['rex_agents.snapshot'], package.loaded['rex_agents.pins'] = orig_reconcile, orig_snapshot, orig_pins
+    check('skip_inject pass types nothing', result and result.injected == 0 and #sapi.sent == 0)
+end
+
+print(string.format('SUMMARY: %d passed, %d failed', passed, failed))
+if failed > 0 then rex.stop(1) end
+EOF
