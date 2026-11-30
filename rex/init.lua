@@ -183,86 +183,92 @@ rex.bind("fleet/4", "agents_4")
 -- ctrl+b r enters the exclusive "openrig" key
 -- mode for ONE keypress (once = true). Rex's
 -- mode popup auto-shows the options — no click,
--- no card, no state. 1/2/3 launch rig windows
--- natively; Escape closes.
+-- no card, no state. 1/2/3/4 launch or focus rig
+-- windows natively; Escape closes.
 -- ==========================================
+
+local home = os.getenv("HOME")
 
 rex.mode("openrig", { exclusive = true })
 
+-- Focus the window labeled `window_label` if it already exists in the
+-- resolved session, otherwise create it with `layout`.
+local function focus_or_launch(ctx, window_label, layout)
+  local session_id = ctx.session_id
+  if not session_id or session_id == "" then
+    local sessions = rex.call("session.list")
+    if sessions and sessions.sessions then
+      for _, s in ipairs(sessions.sessions) do
+        if s.label == "openrig-seats" or s.label == "rig-comms" then
+          session_id = s.session_id
+          break
+        end
+      end
+    end
+  end
+  if session_id and session_id ~= "" then
+    local view = rex.session.view({ session_id = session_id })
+    if view and view.windows then
+      for _, w in ipairs(view.windows) do
+        if w.label == window_label then
+          if ctx.client_id then
+            rex.client.queue("session.select", { session_id = session_id, window_id = w.window_id })
+          end
+          return { window_id = w.window_id }
+        end
+      end
+    end
+  end
+  return rex.session.new_window({
+    session_id = session_id,
+    window_label = window_label,
+    layout = layout,
+  })
+end
+
 local function openrig_launch(window_label, command)
   return function(ctx)
-    local w, err = rex.session.new_window({
-      window_label = window_label,
-      layout = {
-        block = {
-          flavor = "com.superlogical.terminal.shell",
-          label = window_label,
-          options = {
-            command = command,
-            exit = { on_completion = false }
-          }
+    return focus_or_launch(ctx, window_label, {
+      block = {
+        flavor = "com.superlogical.terminal.shell",
+        label = window_label,
+        options = {
+          command = command,
+          exit = { on_completion = false }
         }
       }
     })
-    if err ~= nil then error(err, 0) end
-    return { window_id = w.window_id }
   end
 end
 
-local picker_active = false
-
+-- once = true: the mode leaves after a single keypress, so it
+-- can never outlive the picker or hijack the keyboard.
 rex.action({
   name = "openrig_picker",
   title = "OpenRig Picker",
   run = function(ctx)
-    -- once = true: the mode leaves after a single keypress, so it
-    -- can never outlive the picker or hijack the keyboard.
     if ctx.origin == "key" or ctx.origin == "palette" then
-      picker_active = true
-      -- Bigger font while the picker is up; restored on every exit path.
-      rex.client.queue("client.font.increase")
-      rex.client.queue("client.font.increase")
       rex.client.queue("client.mode.enter", { name = "openrig", once = true })
     end
   end
 })
 
--- Restore the font on every way out of the picker.
-local function openrig_font_restore(ctx)
-  if picker_active then
-    picker_active = false
-    if ctx.origin == "key" or ctx.origin == "palette" then
-      rex.client.queue("client.font.decrease")
-      rex.client.queue("client.font.decrease")
-    end
-  end
-end
-
 rex.action({
   name = "openrig_kernel",
   title = "⚙ Kernel",
-  run = function(ctx)
-    openrig_font_restore(ctx)
-    return openrig_launch("rig-kernel", { "rig", "attach" })(ctx)
-  end
+  run = openrig_launch("rig-kernel", { "rig", "attach" })
 })
 
 rex.action({
   name = "openrig_review",
   title = "🔍 Review",
-  run = function(ctx)
-    openrig_font_restore(ctx)
-    return openrig_launch("rig-review", { "rig", "up", "code-review", "--existing" })(ctx)
-  end
+  run = openrig_launch("rig-review", { "rig", "up", "code-review", "--existing" })
 })
 
 rex.action({
   name = "openrig_dashboard",
   title = "⚡ Dashboard",
-  run = function(ctx)
-    openrig_font_restore(ctx)
-    return openrig_launch("rig-tui", { "rig", "tui" })(ctx)
-  end
+  run = openrig_launch("rig-tui", { "rig", "tui" })
 })
 
 -- ==========================================
@@ -275,7 +281,6 @@ rex.action({
 -- ==========================================
 
 local function layout_rig_cockpit()
-  local home = os.getenv("HOME")
   local top_right = rex.layout.vertical(0.45,
     rex.layout.block({
       flavor = "com.superlogical.terminal.shell",
@@ -322,48 +327,13 @@ local function layout_rig_cockpit()
 end
 
 local function openrig_cockpit_run(ctx)
-  local session_id = ctx.session_id
-  if not session_id or session_id == "" then
-    local sessions = rex.call("session.list")
-    if sessions and sessions.sessions then
-      for _, s in ipairs(sessions.sessions) do
-        if s.label == "openrig-seats" or s.label == "rig-comms" then
-          session_id = s.session_id
-          break
-        end
-      end
-    end
-  end
-
-  -- If control window already exists in session, focus it
-  if session_id and session_id ~= "" then
-    local view = rex.session.view({ session_id = session_id })
-    if view and view.windows then
-      for _, w in ipairs(view.windows) do
-        if w.label == "control" then
-          if ctx.client_id then
-            rex.client.queue("session.select", { session_id = session_id, window_id = w.window_id })
-          end
-          return { window_id = w.window_id }
-        end
-      end
-    end
-  end
-
-  return rex.session.new_window({
-    session_id = session_id,
-    window_label = "control",
-    layout = layout_rig_cockpit(),
-  })
+  return focus_or_launch(ctx, "control", layout_rig_cockpit())
 end
 
 rex.action({
   name = "rig_cockpit",
   title = "🕹 Cockpit",
-  run = function(ctx)
-    openrig_font_restore(ctx)
-    return openrig_cockpit_run(ctx)
-  end
+  run = openrig_cockpit_run
 })
 
 rex.action({
@@ -371,32 +341,16 @@ rex.action({
   title = "📥 Human Inbox",
   description = "Open interactive human inbox for keita@external",
   run = function(ctx)
-    local home = os.getenv("HOME")
-    openrig_font_restore(ctx)
-    return rex.session.new_window({
-      session_id = ctx.session_id,
-      window_label = "inbox",
-      layout = {
-        block = {
-          flavor = "com.superlogical.terminal.shell",
-          label = "human-inbox",
-          options = {
-            command = { home .. "/Developer/experiments/sbx-rig/queue-human.sh" },
-            exit = { on_completion = false },
-          }
+    return focus_or_launch(ctx, "inbox", {
+      block = {
+        flavor = "com.superlogical.terminal.shell",
+        label = "human-inbox",
+        options = {
+          command = { home .. "/Developer/experiments/sbx-rig/queue-human.sh" },
+          exit = { on_completion = false },
         }
       }
     })
-  end
-})
-
--- Escape closes the picker AND restores the font (needs a binding
--- so the reset runs; with once = true the mode still leaves).
-rex.action({
-  name = "openrig_cancel",
-  title = "Close",
-  run = function(ctx)
-    openrig_font_restore(ctx)
   end
 })
 
@@ -404,10 +358,6 @@ rex.bind("openrig/1", "openrig_kernel")
 rex.bind("openrig/2", "openrig_review")
 rex.bind("openrig/3", "openrig_dashboard")
 rex.bind("openrig/4", "rig_cockpit")
-rex.bind("openrig/5", "rig_cockpit")
-rex.bind("openrig/c", "rig_cockpit")
-rex.bind("openrig/q", "rig_cockpit")
-rex.bind("openrig/escape", "openrig_cancel")
 
 rex.bind("ctrl+b>r", "openrig_picker")
 rex.bind("ctrl+b>c", "rig_cockpit")
