@@ -11,7 +11,14 @@ rex.bind("ctrl+b>ctrl+b", "pane.send_key", { key = "ctrl+b" })
 -- tmux: session switching (~/.config/tmux/tmux.conf:89-92)
 rex.bind("ctrl+b>b", "session.switch")
 rex.bind("ctrl+b>o", "session.switch")
-rex.bind("ctrl+b>p", "session.switch")
+rex.bind("ctrl+b>shift+p", "session.switch")
+rex.bind("ctrl+p", "client.palette.toggle")
+rex.bind("cmd+p", "client.palette.toggle")
+rex.bind("ctrl+b>p", "client.palette.toggle")
+
+-- cmd+k focuses the tab filter; shift+cmd+k opens the session switcher.
+rex.bind("cmd+k", "client.sidebar.filter.focus")
+rex.bind("shift+cmd+k", "session.switch")
 rex.bind("ctrl+b>f", "session.switch")
 
 -- tmux: config reload (~/.config/tmux/tmux.conf:95)
@@ -32,6 +39,12 @@ rex.bind("ctrl+b>left", "pane.focus", { direction = "left" })
 rex.bind("ctrl+b>down", "pane.focus", { direction = "down" })
 rex.bind("ctrl+b>up", "pane.focus", { direction = "up" })
 rex.bind("ctrl+b>right", "pane.focus", { direction = "right" })
+
+-- Direct pane navigation
+rex.bind("shift+cmd+left", "pane.focus", { direction = "left" })
+rex.bind("shift+cmd+down", "pane.focus", { direction = "down" })
+rex.bind("shift+cmd+up", "pane.focus", { direction = "up" })
+rex.bind("shift+cmd+right", "pane.focus", { direction = "right" })
 
 -- Close keys: cmd+w closes the focused pane (safe, granular);
 -- shift+cmd+w closes the whole tab. Window close stays in the palette.
