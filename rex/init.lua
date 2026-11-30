@@ -92,6 +92,58 @@ local function layout_4_agents()
   return rex.layout.vertical(0.5, top, bottom)
 end
 
+-- Team layout: 3 implementers (agy / flash) in a top row, 2 reviewers (pi)
+-- in a bottom row — review-1 on gpt-6.1-terra (Codex provider), review-2
+-- on zai-glm-5-3-flash (Mistral provider) — and a coordinator (agy) in a
+-- centered floating layer that is NOT maximized.
+local function layout_team()
+  local agy = os.getenv("HOME") .. "/.local/bin/agy"
+  local top = rex.layout.horizontal(1 / 3,
+    agent_pane({ agy, "--model", "gemini-3.8-flash-medium" }, "impl-1"),
+    rex.layout.horizontal(0.5,
+      agent_pane({ agy, "--model", "gemini-3.8-flash-medium" }, "impl-2"),
+      agent_pane({ agy, "--model", "gemini-3.8-flash-medium" }, "impl-3")
+    )
+  )
+  local bottom = rex.layout.horizontal(0.5,
+    agent_pane({ "pi", "--model", "openai-codex/gpt-6.1-terra" }, "review-terra"),
+    agent_pane({ "pi", "--model", "mistral/zai-glm-5-3-flash" }, "review-glm-flash")
+  )
+  return rex.layout.vertical(0.55, top, bottom)
+end
+
+rex.action({
+  name = "team_6",
+  title = "Open Team (3 impl / coord / 2 review)",
+  run = function(ctx)
+    local result = rex.session.new_window({
+      session_id = ctx.session_id,
+      window_label = "team-6",
+      layout = layout_team(),
+    })
+    if result and result.window_id then
+      rex.call("session.new_layer", {
+        session_id = ctx.session_id,
+        window_id = result.window_id,
+        bounds = { 0.25, 0.30, 0.5, 0.42 },
+        focus = true,
+        layout = agent_pane({ os.getenv("HOME") .. "/.local/bin/agy" }, "coordinator"),
+      })
+      -- Brief every agent (identity, block IDs, roster, topology) once the
+      -- TUIs are up. Detached: the action returns immediately, the briefer
+      -- retries each rex-say until the agent is ready (~2 min max each).
+      rex.exec.start({
+        os.getenv("HOME") .. "/.local/bin/rex", "do",
+        os.getenv("HOME") .. "/.config/rex/bin/team-brief.lua",
+        "session=" .. ctx.session_id, "window=" .. result.window_id,
+      }, { detach = true })
+    end
+    return result
+  end
+})
+
+rex.bind("ctrl+b>t", "team_6")
+
 -- Fleet mode: exclusive so only 3, 4, or Escape do anything
 rex.mode("fleet", { exclusive = true })
 
