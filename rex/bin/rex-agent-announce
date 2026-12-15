@@ -103,7 +103,10 @@ print(json.load(sys.stdin).get("transcript_path") or "")' 2>/dev/null)
     # same override as rex-agentd, so isolated tests can redirect the spool
     spool_dir=${REX_AGENTS_STATE:-$HOME/.local/state/rex-agents}
     mkdir -p "$spool_dir" 2>/dev/null
-    printf '%s|%s|%s|%s|%s\n' "$agent" "$sid" "$cwd" "$tp" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    # A stale REX_BLOCK (the codex app-server daemon outlives its pane) is harmless:
+    # the daemon re-checks that the block is live and runs this same agent.
+    case "$rex_block" in block:*) ;; *) rex_block= ;; esac
+    printf '%s|%s|%s|%s|%s|%s\n' "$agent" "$sid" "$cwd" "$tp" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rex_block" \
         >> "$spool_dir/announcements.log" 2>/dev/null
     exit 0
 fi

@@ -142,6 +142,16 @@ local function append(path, line)
     return true
 end
 local ISO = '^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$'
+-- Line format: agent|sid|cwd|transcript|ts|block. The trailing block field is optional: hook versions
+-- older than 2026-12-15 wrote five fields, and those lines must keep working.
+local function parse_line(line)
+    local agent, sid, cwd, tp, ts, block = line:match('^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$')
+    if not agent then
+        agent, sid, cwd, tp, ts = line:match('^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$')
+        block = ''
+    end
+    return agent, sid, cwd, tp, ts, block or ''
+end
 -- Find the block whose foreground pid is `pid`.
 local function pane_with_pid(api, rows, pid)
     for _, row in ipairs(rows) do
@@ -193,7 +203,7 @@ function M.resolve_pending(api, cfg, rows, opts)
         assert(os.rename(spool, work))
         local kept_lines = {}
         for _, line in ipairs(read_lines(work)) do
-            local agent, sid, cwd, tp, ts = line:match('^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$')
+            local agent, sid, cwd, tp, ts, block = parse_line(line)
             local keep = function() kept_lines[#kept_lines + 1] = line; result.kept = result.kept + 1 end
             if not agent or agent == '' then
                 logger.write(cfg.log, 'dropping malformed announcement line'); result.dropped = result.dropped + 1

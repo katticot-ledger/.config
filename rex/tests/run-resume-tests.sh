@@ -232,6 +232,33 @@ do
     check('skip_inject pass types nothing', result and result.injected == 0 and #sapi.sent == 0)
 end
 
+-- Spool: 5-field lines still parse, 6-field lines carry a block -----------------------------------------------
+do
+    local function spool_case(content)
+        local n2 = tmp .. '/spool' .. tostring(os.time()) .. tostring(math.random(1, 1000000))
+        rex.exec({'/bin/mkdir', '-p', n2})
+        local f = assert(io.open(n2 .. '/announcements.log', 'w')); f:write(content); f:close()
+        return {db = fresh_db(fake({})), log = n2 .. '/plugin.log', state = n2}
+    end
+    local function read(path)
+        local h = io.open(path); if not h then return '' end
+        local s2 = h:read('*a'); h:close(); return s2
+    end
+    local cfg5 = spool_case('codex|11111111-1111-1111-1111-111111111111|/tmp|/nope.jsonl|2026-12-15T09:00:00Z\n')
+    local r5 = spool.resolve_pending(fake({}), cfg5, {}, {dry_run = false})
+    check('5-field spool line parses (no candidate pane => dropped, not malformed)', r5 and r5.dropped == 1, r5 and r5.dropped)
+    check('5-field drop is the stale rule, not a parse error',
+        read(cfg5.state .. '/plugin.log'):find('dropping stale announcement codex', 1, true) ~= nil,
+        read(cfg5.state .. '/plugin.log'))
+
+    local cfg6 = spool_case('codex|11111111-1111-1111-1111-111111111111|/tmp|/nope.jsonl|2026-12-15T09:00:00Z|block:dead\n')
+    local r6 = spool.resolve_pending(fake({}), cfg6, {}, {dry_run = false})
+    check('6-field spool line parses (dead block => dropped)', r6 and r6.dropped == 1, r6 and r6.dropped)
+    local log6 = read(cfg6.state .. '/plugin.log')
+    check('6-field line is not malformed',
+        log6:find('dropping stale announcement codex', 1, true) ~= nil and log6:find('malformed', 1, true) == nil, log6)
+end
+
 print(string.format('SUMMARY: %d passed, %d failed', passed, failed))
 if failed > 0 then rex.stop(1) end
 EOF
