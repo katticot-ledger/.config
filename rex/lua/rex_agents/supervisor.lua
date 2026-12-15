@@ -73,7 +73,7 @@ function M.ensure(api, options)
     end
     local handle, spawn_err = api.exec.start({'/bin/sh', '-c', M.SCRIPT, 'rex_agents_daemon', cfg.root, cfg.server, cfg.rex,
         cfg.log, cfg.state, cfg.db, cfg.allow_live_db and '1' or '0', options.dry_run == false and 'false' or 'true',
-        options.allow_inject == true and 'true' or 'false'}, {detach = true})
+        options.allow_inject == true and '1' or '0'}, {detach = true})
     if not handle then logger.write(cfg.log, 'spawn failed: ' .. tostring(spawn_err)); return nil, tostring(spawn_err) end
     local file = io.open(cfg.pidfile, 'w')
     if file then file:write(tostring(handle.pid), '\n'); file:close() end

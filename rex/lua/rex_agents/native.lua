@@ -8,9 +8,9 @@
 local core = require('rex_agents.core')
 local M = {}
 
--- Agents with a trust rule built into Rex. pi/antigravity only get native resume when the config sets
--- resume.trust.pi / resume.trust.agy (not set today); add them here if that changes.
-M.AGENTS = {claude = true, codex = true, opencode = true}
+-- Agents with a trust rule built into Rex. Antigravity (agy) only gets native resume when the config sets
+-- resume.trust.agy (not set today); add it here if that changes.
+M.AGENTS = {claude = true, codex = true, opencode = true, pi = true}
 
 -- Returns 'native' | 'none' | nil, reason (call failed or malformed).
 function M.check(api, session, block)

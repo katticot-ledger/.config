@@ -229,6 +229,34 @@ do
     assert_eq('watchdog silent on healthy tick', read_file(logpath), nil)
 end
 
+-- Test 9: supervisor.ensure passes allow_inject as '1'/'0' matching config.flag
+do
+    local config = require('rex_agents.config')
+    local state = tmp .. '/t9'
+    mkdir(state)
+    local captured
+    local fake_api = {
+        exec = setmetatable({
+            start = function(argv)
+                captured = argv
+                return {pid = 99999}
+            end,
+        }, {
+            __call = function() return {ok = true, code = 0, stdout = ''} end,
+        }),
+    }
+    local res, err = supervisor.ensure(fake_api, {
+        root = root, server = 'unix:///tmp/srv.sock', rex = 'rex',
+        state = state, log = state .. '/plugin.log',
+        db = state .. '/pins.db', dry_run = false, allow_inject = true,
+    })
+    assert_true('supervisor.ensure succeeded', res ~= nil, err)
+    local inject_arg = captured and captured[#captured]
+    local flag_val, flag_err = config.flag(inject_arg)
+    assert_eq('supervisor passes allow_inject=1 accepted by config.flag', flag_val, true)
+    assert_eq('supervisor allow_inject=1 has no flag error', flag_err, nil)
+end
+
 assert_eq('bystander was never signalled', kill_bystander_called, false)
 print(string.format('SUMMARY: %d passed, %d failed', passed, failed))
 if failed > 0 then rex.stop(1) end

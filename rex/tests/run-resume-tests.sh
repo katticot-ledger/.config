@@ -104,7 +104,8 @@ do
         and native.skip_reason(fake({}), 's', 'b', 'claude') ~= nil)
     local erroring = fake({['block.method:program_resume_records'] = function() return nil, 'boom' end})
     check('call error fails closed for claude', native.skip_reason(erroring, 's', 'b', 'claude') ~= nil)
-    check('call error proceeds for pi', native.skip_reason(erroring, 's', 'b', 'pi') == nil)
+    check('call error fails closed for pi', native.skip_reason(erroring, 's', 'b', 'pi') ~= nil)
+    check('call error proceeds for agy', native.skip_reason(erroring, 's', 'b', 'agy') == nil)
 end
 
 -- B4 in resume.plan ----------------------------------------------------------------------------------------------
@@ -112,6 +113,7 @@ do
     local api = fake({
         ['block.method:program_resume_records:block:n'] = {records = {{trusted = true, chosen = true}}},
         ['block.method:program_resume_records:block:e'] = function() return nil, 'down' end,
+        ['block.method:program_resume_records:block:p'] = {records = {}},
         ['block.method:process'] = SHELL, ['block.method:program_status'] = NOREC,
     })
     local db = fresh_db(api)
@@ -196,7 +198,7 @@ do
 
     -- inject types the exact file command.
     local iapi = fake({['session.list_blocks'] = {blocks = {{block_id = 'block:p'}}}, ['block.method:process'] = SHELL,
-        ['block.method:program_status'] = NOREC})
+        ['block.method:program_status'] = NOREC, ['block.method:program_resume_records'] = {records = {}}})
     local db = fresh_db(iapi)
     local entry = {block = 'block:p', session = 's', agent = 'pi', state = 'ready', command = 'cd -- /tmp && exec pi --session sid-9 ',
         pin = {agent = 'pi', session_id = 'sid-9', cwd = '/tmp', extra_args = ''}}
@@ -205,7 +207,7 @@ do
     check('inject uses exact pi file', iapi.sent[1] and iapi.sent[1]:find(path, 1, true) ~= nil, iapi.sent[1])
 
     local fapi = fake({['session.list_blocks'] = {blocks = {{block_id = 'block:q'}}}, ['block.method:process'] = SHELL,
-        ['block.method:program_status'] = NOREC})
+        ['block.method:program_status'] = NOREC, ['block.method:program_resume_records'] = {records = {}}})
     local fdb = fresh_db(fapi)
     local fentry = {block = 'block:q', session = 's', agent = 'pi', state = 'ready', command = 'cd -- /tmp && exec pi --session nofile ',
         pin = {agent = 'pi', session_id = 'nofile', cwd = '/tmp', extra_args = ''}}

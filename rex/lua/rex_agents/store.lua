@@ -69,8 +69,8 @@ function M.get(api, db, block)
     local out = M.run(api, db, "SELECT * FROM pins WHERE block_id='" .. esc(block) .. "';", true)
     if not out then return M.SENTINEL end
     if not out:match('%S') then return nil end
-    local rows = api.json.decode(out)
-    if type(rows) ~= 'table' then return M.SENTINEL end
+    local ok, rows = pcall(api.json.decode, out)
+    if not ok or type(rows) ~= 'table' then return M.SENTINEL end
     return rows[1]
 end
 -- Ordinary pin writer. entry = {block, agent, session, cwd, rex_session, extra}.

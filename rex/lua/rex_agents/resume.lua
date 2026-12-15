@@ -16,8 +16,9 @@ local function exact_command(api, entry)
     return agents.resume_cmd(pin.agent, path, pin.cwd, pin.extra_args) or entry.command
 end
 local function empty_shell(api, session, block)
-    local process = api.call('block.method', {session_id = session, block_id = block, method = 'process'})
-    local status = api.call('block.method', {session_id = session, block_id = block, method = 'program_status'})
+    local ok1, process = pcall(api.call, 'block.method', {session_id = session, block_id = block, method = 'process'})
+    local ok2, status = pcall(api.call, 'block.method', {session_id = session, block_id = block, method = 'program_status'})
+    if not ok1 or not ok2 then return false end
     return core.classify(process, status) == 'candidate'
 end
 -- Plan: one entry per pin whose block is in the snapshot. Writes nothing.
@@ -81,6 +82,8 @@ function M.inject(api, cfg, entry, opts)
     end
     if not present then return {skipped = 'pane vanished'} end
     if not empty_shell(api, entry.session, entry.block) then return {skipped = 'pane is not an empty shell'} end
+    local native_skip = native.skip_reason(api, entry.session, entry.block, entry.agent)
+    if native_skip then return {skipped = native_skip} end
     entry.command = exact_command(api, entry)
     local claimed, err = store.claim_resume(api, cfg.db, entry.block, 'inject')
     if claimed == nil then return nil, 'event not persisted, nothing sent: ' .. tostring(err) end

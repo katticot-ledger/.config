@@ -6,6 +6,7 @@ local core = require('rex_agents.core')
 local store = require('rex_agents.store')
 local pins = require('rex_agents.pins')
 local logger = require('rex_agents.log')
+local rekey = require('rex_agents.rekey')
 local M = {TTL = 600, LOCK_STALE = 900}
 local AGENT_BY_ID = {pi = 'pi', claude = 'claude', codex = 'codex', antigravity = 'antigravity', opencode = 'opencode'}
 local ARGV0 = {pi = 'pi', claude = 'claude', codex = 'codex', antigravity = 'agy', opencode = 'opencode'}
@@ -160,8 +161,10 @@ local function focused_pane(api, rows, focus, agent, cwd)
                 for _, block in ipairs(core.sequence(layer.blocks) and layer.blocks or {}) do
                     local process = api.call('block.method', {session_id = focus.session, block_id = block.block_id, method = 'process'})
                     local fg = type(process) == 'table' and process.foreground
-                    if type(fg) == 'table' and fg.argv0 == expect and fg.cwd == cwd then
-                        return owner_row(rows, block.block_id)
+                    if type(fg) == 'table' and fg.argv0 == expect then
+                        local p_fg = rekey.physical(api, fg.cwd) or fg.cwd
+                        local p_cwd = rekey.physical(api, cwd) or cwd
+                        if p_fg == p_cwd then return owner_row(rows, block.block_id) end
                     end
                 end
             end
@@ -207,13 +210,17 @@ function M.resolve_pending(api, cfg, rows, opts)
                     logger.write(cfg.log, 'dropping invalid announcement ' .. agent .. ' ' .. sid); result.dropped = result.dropped + 1
                 else
                     local row, how
-                    local listed = core.text(tp) and exec_ok(api, {'/usr/sbin/lsof', '-t', tp}, 5)
-                    local opid = listed and listed:match('(%d+)')
-                    if opid then
-                        row = pane_with_pid(api, rows, opid); how = 'spool'
-                        if not row then row = focused_pane(api, rows, opts.focus, agent, cwd); how = 'focused' end
+                    local listed = core.text(tp) and tp:sub(1, 1) == '/' and exec_ok(api, {'/usr/sbin/lsof', '-t', '--', tp}, 5)
+                    local any_pid = false
+                    if listed then
+                        for opid in listed:gmatch('%d+') do
+                            any_pid = true
+                            row = pane_with_pid(api, rows, opid)
+                            if row then how = 'spool'; break end
+                        end
+                        if any_pid and not row then row = focused_pane(api, rows, opts.focus, agent, cwd); how = 'focused' end
                     end
-                    if not opid or not row then keep()
+                    if not any_pid or not row then keep()
                     else
                         local entry = {block = row.block, agent = agent, session = sid, cwd = cwd, rex_session = row.session, extra = ''}
                         local existing = store.get(api, cfg.db, row.block)
