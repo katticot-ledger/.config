@@ -299,12 +299,63 @@ do
     write_spool(cfg3.state,
         'codex|55555555-5555-5555-5555-555555555552|/nopex|/nope.jsonl|' .. now_iso .. '|block:aa\n' ..
         'codex|55555555-5555-5555-5555-555555555551|/nopex|/nope.jsonl|' .. older .. '|block:zz\n')
-    local r3 = spool.resolve_pending(fake({}), cfg3, {}, {dry_run = false})
+    local oapi = fake({['block.method:process:block:o'] = {foreground = {name = 'codex', pid = 7, argv0 = 'codex', cwd = '/nopex'}}})
+    store.pin_claim(oapi, cfg3.db, {block = 'block:o', agent = 'codex', session = 'other', cwd = '/nopex', rex_session = 's'}, false)
+    local r3 = spool.resolve_pending(oapi, cfg3, {{block = 'block:o', session = 's'}}, {dry_run = false})
     check('retained lines are written back in time order', (function()
         local h = io.open(cfg3.state .. '/announcements.log'); if not h then return false end
         local first = h:read('*l'); h:close()
         return first ~= nil and first:find(older, 1, true) ~= nil
     end)(), r3 and (r3.kept .. '/' .. r3.dropped))
+end
+
+-- Spool: unique cwd pane, ambiguity refusal, and no expiry while a candidate exists --------------------------
+do
+    local function write_spool(dir, line)
+        rex.exec({'/bin/mkdir', '-p', dir})
+        local f = assert(io.open(dir .. '/announcements.log', 'w')); f:write(line); f:close()
+    end
+    local function log_of(path)
+        local h = io.open(path); if not h then return '' end
+        local s2 = h:read('*a'); h:close(); return s2
+    end
+    local now_iso = os.date('!%Y-%m-%dT%H:%M:%SZ')
+    local old_iso = os.date('!%Y-%m-%dT%H:%M:%SZ', os.time() - 2 * 3600)
+    local only = {foreground = {name = 'codex', pid = 5, argv0 = 'codex', cwd = '/tmp'}}
+
+    -- exactly one unpinned codex pane at /tmp => pin it
+    local cfg = {db = fresh_db(fake({})), log = tmp .. '/uc1.log', state = tmp .. '/uc1'}
+    write_spool(cfg.state, 'codex|55555555-5555-5555-5555-555555555555|/tmp|/nope.jsonl|' .. now_iso .. '|\n')
+    local api = fake({['block.method:process:block:c1'] = only})
+    local r = spool.resolve_pending(api, cfg, {{block = 'block:c1', session = 's'}}, {dry_run = false})
+    check('unique unpinned pane at the announced cwd is pinned', r and r.pinned == 1, r and r.pinned)
+    check('cwd pin records the codex session',
+        rows_count(api, cfg.db, "SELECT count(*) FROM pins WHERE block_id='block:c1' AND agent='codex';") == 1)
+
+    -- two unpinned codex panes at /tmp => refuse, keep the line
+    local cfg2 = {db = fresh_db(fake({})), log = tmp .. '/uc2.log', state = tmp .. '/uc2'}
+    write_spool(cfg2.state, 'codex|66666666-6666-6666-6666-666666666666|/tmp|/nope.jsonl|' .. now_iso .. '|\n')
+    local api2 = fake({['block.method:process:block:c1'] = only, ['block.method:process:block:c2'] = only})
+    local r2 = spool.resolve_pending(api2, cfg2, {{block = 'block:c1', session = 's'}, {block = 'block:c2', session = 's'}}, {dry_run = false})
+    check('two candidate panes pin nothing', r2 and r2.pinned == 0, r2 and r2.pinned)
+    check('ambiguous announcement is kept', r2 and r2.kept == 1, r2 and r2.kept)
+    check('ambiguity is logged',
+        log_of(cfg2.log):find('announcement ambiguous: 2 unpinned codex panes at /tmp', 1, true) ~= nil, log_of(cfg2.log))
+
+    -- old line, pane still present and pinned => kept, not dropped
+    local cfg3 = {db = fresh_db(fake({})), log = tmp .. '/uc3.log', state = tmp .. '/uc3'}
+    write_spool(cfg3.state, 'codex|77777777-7777-7777-7777-777777777777|/tmp|/nope.jsonl|' .. old_iso .. '|\n')
+    local api3 = fake({['block.method:process:block:c1'] = only})
+    store.pin_claim(api3, cfg3.db, {block = 'block:c1', agent = 'codex', session = 'other', cwd = '/tmp', rex_session = 's'}, false)
+    local r3 = spool.resolve_pending(api3, cfg3, {{block = 'block:c1', session = 's'}}, {dry_run = false})
+    check('ancient line kept while a same-agent pane exists', r3 and r3.kept == 1 and r3.dropped == 0, r3 and (r3.kept .. '/' .. r3.dropped))
+
+    -- no pane at that cwd at all => still expires
+    local cfg4 = {db = fresh_db(fake({})), log = tmp .. '/uc4.log', state = tmp .. '/uc4'}
+    write_spool(cfg4.state, 'codex|88888888-8888-8888-8888-888888888888|/tmp|/nope.jsonl|' .. old_iso .. '|\n')
+    local api4 = fake({['block.method:process:block:p'] = {foreground = {name = 'pi', pid = 6, argv0 = 'pi', cwd = '/tmp'}}})
+    local r4 = spool.resolve_pending(api4, cfg4, {{block = 'block:p', session = 's'}}, {dry_run = false})
+    check('line with no candidate pane still expires', r4 and r4.dropped == 1, r4 and (r4.kept .. '/' .. r4.dropped))
 end
 
 print(string.format('SUMMARY: %d passed, %d failed', passed, failed))

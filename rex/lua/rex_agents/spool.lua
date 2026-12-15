@@ -7,7 +7,7 @@ local store = require('rex_agents.store')
 local pins = require('rex_agents.pins')
 local logger = require('rex_agents.log')
 local rekey = require('rex_agents.rekey')
-local M = {TTL = 600, LOCK_STALE = 900}
+local M = {KEEP_MAX = 86400, LOCK_STALE = 900}
 local AGENT_BY_ID = {pi = 'pi', claude = 'claude', codex = 'codex', antigravity = 'antigravity', opencode = 'opencode'}
 local ARGV0 = {pi = 'pi', claude = 'claude', codex = 'codex', antigravity = 'agy', opencode = 'opencode'}
 local SPOOL_AGENTS = {pi = true, claude = true, codex = true, antigravity = true}
@@ -192,6 +192,25 @@ local function pane_for_block(api, rows, block, agent)
     local fg = type(process) == 'table' and process.foreground
     if type(fg) == 'table' and fg.argv0 == ARGV0[agent] then return row end
 end
+-- Live panes of `agent` sitting at the physical `cwd`; unpinned limits it to panes with no pin row.
+-- Both sides are physicalized: the announcement carries the cwd the harness reported, which on macOS may be
+-- the /tmp spelling while Rex reports /private/tmp (same rule as focused_pane).
+local function panes_at_cwd(api, cfg, rows, agent, cwd, unpinned)
+    local out = {}
+    local target = rekey.physical(api, cwd) or cwd
+    for _, row in ipairs(rows) do
+        local process = api.call('block.method', {session_id = row.session, block_id = row.block, method = 'process'})
+        local fg = type(process) == 'table' and process.foreground
+        if type(fg) == 'table' and fg.argv0 == ARGV0[agent] then
+            local physical = rekey.physical(api, fg.cwd) or fg.cwd
+            if physical == target then
+                local pin = unpinned and store.get(api, cfg.db, row.block) or nil
+                if not unpinned or pin == nil then out[#out + 1] = row end
+            end
+        end
+    end
+    return out
+end
 -- resolve_pending port (Bash 562-674). opts = {dry_run (default true), focus = {session, window}}.
 -- Returns {pinned, kept, dropped} or {skipped = reason}.
 function M.resolve_pending(api, cfg, rows, opts)
@@ -225,9 +244,7 @@ function M.resolve_pending(api, cfg, rows, opts)
             else
                 cwd = store.san(cwd)
                 local age = store.seconds_since(api, cfg.db, ts)
-                if age and age > M.TTL then
-                    logger.write(cfg.log, 'dropping stale announcement ' .. agent .. ' ' .. sid); result.dropped = result.dropped + 1
-                elseif not age or not M.parse_msg(agent, 'session_id=' .. sid .. ' cwd=' .. cwd) then
+                if not age or not M.parse_msg(agent, 'session_id=' .. sid .. ' cwd=' .. cwd) then
                     logger.write(cfg.log, 'dropping invalid announcement ' .. agent .. ' ' .. sid); result.dropped = result.dropped + 1
                 else
                     local row, how
@@ -245,8 +262,26 @@ function M.resolve_pending(api, cfg, rows, opts)
                             end
                             if any_pid and not row then row = focused_pane(api, rows, opts.focus, agent, cwd); how = 'focused' end
                         end
+                        if not row then
+                            -- No block id and no open transcript: accept only a single unpinned pane of this agent at
+                            -- this exact cwd. Two candidates is ambiguity, never a pick.
+                            local fresh = panes_at_cwd(api, cfg, rows, agent, cwd, true)
+                            if #fresh == 1 then
+                                row, how = fresh[1], 'cwd'
+                            elseif #fresh > 1 then
+                                logger.write(cfg.log, 'announcement ambiguous: ' .. #fresh .. ' unpinned ' .. agent ..
+                                    ' panes at ' .. cwd .. ' (session ' .. sid .. ')')
+                            end
+                        end
                     end
-                    if not row then keep()
+                    if not row then
+                        -- The pane may not have started (or may not have announced) yet: keep the line while a pane
+                        -- of this agent sits at that cwd, instead of expiring it out from under a live session.
+                        if #panes_at_cwd(api, cfg, rows, agent, cwd, false) > 0 and age <= M.KEEP_MAX then keep()
+                        else
+                            logger.write(cfg.log, 'dropping stale announcement ' .. agent .. ' ' .. sid .. ' (no pane at ' .. cwd .. ')')
+                            result.dropped = result.dropped + 1
+                        end
                     else
                         local entry = {block = row.block, agent = agent, session = sid, cwd = cwd, rex_session = row.session, extra = ''}
                         local existing = store.get(api, cfg.db, row.block)
