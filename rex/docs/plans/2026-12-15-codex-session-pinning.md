@@ -662,3 +662,29 @@ git -C ~/.config commit -m "docs(rex): announce format and codex pinning rules"
 - **Placeholders:** none; each step carries the code or the command it needs.
 - **Type consistency:** `parse_line` returns 6 values (Task 1) and is the only parser used in `resolve_pending`; `panes_at_cwd(api, cfg, rows, agent, cwd, unpinned)` is defined in Task 2 and used unchanged in Task 3; `candidates_since(api, agent, cwd, since, opts)` is defined and consumed in Task 4; `exact_id`'s new `since` argument is threaded through its single call site in the same task.
 - **Review Focus:** (1) ambiguity test in Task 3; (2) dead-block test in Task 2; (3) 6-field and 5-field parsing in Task 1 plus the dead-block case in Task 2; (4) the second-announcement assertion in Task 2; (5) the same test's upsert path (one pin row, one pin event after the pin already exists — the session-id change case is already covered by the existing `spool.pin_record` tests); (6) same-cwd `pi` pane must not be chosen → `panes_at_cwd` filters on `argv0`, and Task 3's expiry case puts a `pi` pane at the same cwd; (7) Task 4's two-rollout ambiguity test.
+
+---
+
+## Implementation notes (2026-12-15, as built)
+
+- **Task 0 committed seven files**, not five: the two test harnesses (`tests/run-lua-tests.sh`,
+  `tests/run-resume-tests.sh`) are the tests for that hardening and would otherwise have bled into later
+  commits.
+- **Task 2/3 tests use `os.date('!%Y-%m-%dT%H:%M:%SZ')` instead of a fixed `2026-12-15T09:00:00Z`.** A fixed
+  old timestamp trips the (then still present) 10-minute TTL, which would have made Task 2 depend on Task 3's
+  expiry change. Only Task 3's own cases use deliberately old timestamps.
+- **Extra fix the plan missed:** the spool carry-back sorted retained lines by their *last* field
+  (`a:match('([^|]*)$')`), which was the timestamp in a 5-field line but becomes the block id in a 6-field
+  line. That silently destroyed the time ordering the merge relies on. Now sorted by `select(5, parse_line(a))`
+  with a test (`retained lines are written back in time order`).
+- **Task 4 gained a wiring test** (`fallback.pass` → `exact_id` → `candidates_since`) by stubbing
+  `fallback.open_transcripts`, `rekey.physical` and `discover.candidates_since`, including the two-candidate
+  refusal. The pure scan is tested against real files under a temp `$HOME`.
+- **Task 5 was run non-disruptively** (the operator asked for changes only on panes that are not running):
+  the daemon process was killed and re-ensured instead of restarting the server, so no session was touched.
+  Proof: `resume pass done entries=16 ready=0 injected=0 allow_inject=true dry_run=false` — every pinned pane
+  was skipped as `not an empty shell`. The two-restart end-to-end proof is still owed on the next natural
+  restart.
+- **Observed while verifying:** the running codex pane pinned itself at `2026-12-15T10:05:04Z` via a status
+  record (`block:01a2790d… codex session=01a2766e…`), i.e. the OSC announce path does work when `REX_BLOCK` is
+  live. That narrows yesterday's failure to the stale-`REX_BLOCK` case, which is what Tasks 1–3 now cover.

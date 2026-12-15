@@ -115,7 +115,7 @@ sqlite3 -header -column ~/.config/rex-agents/pins.db \
 
 ### View Supervisor & Daemon Logs
 ```sh
-tail -n 50 ~/.local/state/rex-agents/agentd.log
+tail -n 50 ~/.local/state/rex-agents/plugin.log
 ```
 
 ### Check Recent Lifecycle Events
@@ -127,4 +127,51 @@ sqlite3 -header -column ~/.config/rex-agents/pins.db \
 ### Force Safe Re-Scan
 ```sh
 rex config reload
+```
+
+---
+
+## 5. Announcements & Codex Coverage
+
+A pane gets a pin from one of four channels, in this order of exactness:
+
+1. **Announced block.** The harness hook (`bin/rex-agent-announce`, or `rex __internal session-start`)
+   announces `session_id` + `cwd` over OSC 7501 when it can find the pane tty. When it cannot (codex runs
+   hooks inside the persistent `codex app-server`, which has no controlling terminal), it spools a line:
+
+   ```
+   agent|session|cwd|transcript|ts|block
+   ```
+
+   The trailing `block` is `REX_BLOCK` from the hook environment. It may be **stale** — the app-server
+   daemon outlives the pane that started it — so the daemon re-checks that the block is live and that its
+   foreground process is that same agent before pinning. Five-field lines from older hooks still parse.
+
+2. **Transcript fd.** `lsof` on `transcript|…` → pid → pane. Works for pi and claude.
+
+3. **Focused pane.** The focused window's pane running that agent at the same physical cwd.
+
+4. **Unique cwd pane.** Exactly one *unpinned* live pane of that agent at the same physical cwd. Two or
+   more candidates is ambiguity: nothing is pinned and the daemon logs
+   `announcement ambiguous: N unpinned <agent> panes at <cwd>`.
+
+A spooled line is no longer dropped on a 10-minute timer. It is kept while any live pane of that agent sits
+at that cwd (cap 24 h, `spool.KEEP_MAX`) and only expires once no such pane exists — a live session used to
+lose its announcement simply because the pane did not start the agent again quickly enough.
+
+### Codex has no open transcript
+
+codex 0.177 keeps threads in SQLite (`~/.codex/state_5.sqlite`) and does not hold the rollout `.jsonl` open,
+so both lsof paths above find nothing. For a codex pane with no pin, `fallback.lua` therefore reads the
+headers of the rollouts written since the pane first appeared
+(`discover.candidates_since`, `-newermt` with an `os.date` local-time string — BSD `find` rejects `@epoch`)
+and accepts only a single exact-cwd match. Measured on this machine: `…/Powerhive2024/token` has 2 codex
+rollouts in the last hour, so the cwd path refuses there by design and the announced block (channel 1) is
+what covers it.
+
+### Verify a codex pin will survive a restart
+
+```sh
+sqlite3 ~/.config/rex-agents/pins.db "SELECT block_id,agent,session_id,updated_at FROM pins WHERE agent='codex';"
+grep 'agent=codex' ~/.local/state/rex-agents/plugin.log | tail -3
 ```
