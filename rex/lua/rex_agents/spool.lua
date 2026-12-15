@@ -181,6 +181,17 @@ local function focused_pane(api, rows, focus, agent, cwd)
         end
     end
 end
+-- The live pane for `block` when its foreground is the announcing agent, else nil.
+-- A block id from the environment can be stale (the codex app-server daemon outlives its pane), so liveness
+-- and the running agent are re-checked here, never trusted from the announcement.
+local function pane_for_block(api, rows, block, agent)
+    if not core.text(block) or block == '' then return nil end
+    local row = owner_row(rows, block)
+    if not row then return nil end
+    local process = api.call('block.method', {session_id = row.session, block_id = block, method = 'process'})
+    local fg = type(process) == 'table' and process.foreground
+    if type(fg) == 'table' and fg.argv0 == ARGV0[agent] then return row end
+end
 -- resolve_pending port (Bash 562-674). opts = {dry_run (default true), focus = {session, window}}.
 -- Returns {pinned, kept, dropped} or {skipped = reason}.
 function M.resolve_pending(api, cfg, rows, opts)
@@ -220,17 +231,22 @@ function M.resolve_pending(api, cfg, rows, opts)
                     logger.write(cfg.log, 'dropping invalid announcement ' .. agent .. ' ' .. sid); result.dropped = result.dropped + 1
                 else
                     local row, how
-                    local listed = core.text(tp) and tp:sub(1, 1) == '/' and exec_ok(api, {'/usr/sbin/lsof', '-t', '--', tp}, 5)
-                    local any_pid = false
-                    if listed then
-                        for opid in listed:gmatch('%d+') do
-                            any_pid = true
-                            row = pane_with_pid(api, rows, opid)
-                            if row then how = 'spool'; break end
+                    local by_block = pane_for_block(api, rows, block, agent)
+                    if by_block then
+                        row, how = by_block, 'block'
+                    else
+                        local listed = core.text(tp) and tp:sub(1, 1) == '/' and exec_ok(api, {'/usr/sbin/lsof', '-t', '--', tp}, 5)
+                        if listed then
+                            local any_pid = false
+                            for opid in listed:gmatch('%d+') do
+                                any_pid = true
+                                row = pane_with_pid(api, rows, opid)
+                                if row then how = 'spool'; break end
+                            end
+                            if any_pid and not row then row = focused_pane(api, rows, opts.focus, agent, cwd); how = 'focused' end
                         end
-                        if any_pid and not row then row = focused_pane(api, rows, opts.focus, agent, cwd); how = 'focused' end
                     end
-                    if not any_pid or not row then keep()
+                    if not row then keep()
                     else
                         local entry = {block = row.block, agent = agent, session = sid, cwd = cwd, rex_session = row.session, extra = ''}
                         local existing = store.get(api, cfg.db, row.block)
@@ -264,7 +280,7 @@ function M.resolve_pending(api, cfg, rows, opts)
             os.remove(spool)
             os.remove(work)
         else
-            table.sort(all, function(a, b) return (a:match('([^|]*)$') or '') < (b:match('([^|]*)$') or '') end)
+            table.sort(all, function(a, b) return (select(5, parse_line(a)) or '') < (select(5, parse_line(b)) or '') end)
             local tmp = spool .. '.tmp.' .. tostring(os.time())
             local file = assert(io.open(tmp, 'w'))
             assert(file:write(table.concat(all, '\n'), '\n'))

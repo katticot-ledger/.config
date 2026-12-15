@@ -259,6 +259,54 @@ do
         log6:find('dropping stale announcement codex', 1, true) ~= nil and log6:find('malformed', 1, true) == nil, log6)
 end
 
+-- Spool: a live announced block wins without lsof ------------------------------------------------------------
+do
+    local codex = {foreground = {name = 'codex', pid = 4242, argv0 = 'codex', cwd = '/tmp'}}
+    local function write_spool(dir, line)
+        rex.exec({'/bin/mkdir', '-p', dir})
+        local f = assert(io.open(dir .. '/announcements.log', 'w')); f:write(line); f:close()
+    end
+    local now_iso = os.date('!%Y-%m-%dT%H:%M:%SZ')
+    local cfg = {db = fresh_db(fake({})), log = tmp .. '/spool-block.log', state = tmp .. '/spoolb'}
+    write_spool(cfg.state, 'codex|33333333-3333-3333-3333-333333333333|/tmp|/nope.jsonl|' .. now_iso .. '|block:cb\n')
+    local api = fake({['block.method:process:block:cb'] = codex})
+    local rows = {{block = 'block:cb', session = 's'}}
+    local r = spool.resolve_pending(api, cfg, rows, {dry_run = false})
+    check('announced live block is pinned', r and r.pinned == 1, r and r.pinned)
+    check('pin row written for the block',
+        rows_count(api, cfg.db, "SELECT count(*) FROM pins WHERE block_id='block:cb' AND agent='codex';") == 1)
+    local touched_lsof = false
+    for _, argv in ipairs(api.stray) do if argv:find('lsof', 1, true) then touched_lsof = true end end
+    check('no lsof run for the announced block', not touched_lsof, table.concat(api.stray, '|'))
+
+    -- second announcement for the same session: no duplicate pin, no second pin event
+    write_spool(cfg.state, 'codex|33333333-3333-3333-3333-333333333333|/tmp|/nope.jsonl|' .. now_iso .. '|block:cb\n')
+    spool.resolve_pending(api, cfg, rows, {dry_run = false})
+    check('same session twice writes one pin and one event',
+        rows_count(api, cfg.db, "SELECT count(*) FROM pins WHERE block_id='block:cb';") == 1
+        and rows_count(api, cfg.db, "SELECT count(*) FROM events WHERE kind='pin';") == 1)
+
+    -- Dead block in the line: must not pin, must not trust the id.
+    local cfg2 = {db = fresh_db(fake({})), log = tmp .. '/spool-block2.log', state = tmp .. '/spoolb2'}
+    write_spool(cfg2.state, 'codex|44444444-4444-4444-4444-444444444444|/tmp|/nope.jsonl|' .. now_iso .. '|block:gone\n')
+    local api2 = fake({})
+    local r2 = spool.resolve_pending(api2, cfg2, {{block = 'block:live', session = 's'}}, {dry_run = false})
+    check('dead announced block pins nothing', r2 and r2.pinned == 0, r2 and r2.pinned)
+
+    -- retained lines go back to the spool in time order whatever their block field says
+    local cfg3 = {db = fresh_db(fake({})), log = tmp .. '/spool-order.log', state = tmp .. '/spoolb3'}
+    local older = os.date('!%Y-%m-%dT%H:%M:%SZ', os.time() - 60)
+    write_spool(cfg3.state,
+        'codex|55555555-5555-5555-5555-555555555552|/nopex|/nope.jsonl|' .. now_iso .. '|block:aa\n' ..
+        'codex|55555555-5555-5555-5555-555555555551|/nopex|/nope.jsonl|' .. older .. '|block:zz\n')
+    local r3 = spool.resolve_pending(fake({}), cfg3, {}, {dry_run = false})
+    check('retained lines are written back in time order', (function()
+        local h = io.open(cfg3.state .. '/announcements.log'); if not h then return false end
+        local first = h:read('*l'); h:close()
+        return first ~= nil and first:find(older, 1, true) ~= nil
+    end)(), r3 and (r3.kept .. '/' .. r3.dropped))
+end
+
 print(string.format('SUMMARY: %d passed, %d failed', passed, failed))
 if failed > 0 then rex.stop(1) end
 EOF
