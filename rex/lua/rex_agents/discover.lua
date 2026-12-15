@@ -108,5 +108,25 @@ function M.verify(api, agent, session_id, cwd, opts)
     if not ids then return nil, err end
     return #ids == 1 and ids[1] == session_id, #ids > 1 and 'ambiguous' or nil
 end
+-- Same exact-cwd rule as M.candidates, but only transcripts modified at or after `since` (epoch seconds).
+-- codex 0.177 keeps threads in SQLite and no longer holds the rollout open, so this is the only evidence left
+-- for a pane that never announced. Age narrows the search; it never selects a winner — see the callers.
+function M.candidates_since(api, agent, cwd, since, opts)
+    local root = ROOTS[agent]
+    if not root then return {} end
+    if not core.text(cwd) or cwd:sub(1, 1) ~= '/' then return nil, 'cwd must be absolute' end
+    -- BSD find (macOS) rejects '@<epoch>' for -newermt; it wants a date string, parsed as local time — the
+    -- same spelling os.date produces for the epoch, so the two agree without a `date` call.
+    local when = os.date('%Y-%m-%d %H:%M:%S', math.floor(tonumber(since) or 0))
+    local result = api.exec({'/usr/bin/find', opts.home .. root, '-type', 'f', '-name', '*.jsonl',
+        '-newermt', when}, {timeout = 15})
+    if not result or not result.ok then return nil, 'find failed' end
+    local ids = {}
+    for path in (result.stdout or ''):gmatch('[^\n]+') do
+        local id, found = header(api, agent, path)
+        if id and found == cwd then ids[#ids + 1] = id end
+    end
+    return ids
+end
 M.header = header
 return M

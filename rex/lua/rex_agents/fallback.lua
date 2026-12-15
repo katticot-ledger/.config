@@ -45,9 +45,17 @@ local function live_now(api)
     end
     return live
 end
-local function exact_id(api, cfg, opts, agent, proc, cwd)
+local function exact_id(api, cfg, opts, agent, proc, cwd, since)
     local files, err = M.open_transcripts(api, opts.home, agent, proc.foreground.pid)
     if not files then return nil, err end
+    if #files == 0 and agent == 'codex' then
+        -- 0.177 keeps no rollout fd open: read the headers of the rollouts written since this pane appeared.
+        -- One candidate is exact; more than one is ambiguity, never a pick.
+        local ids, why = discover.candidates_since(api, 'codex', cwd, (since or os.time()) - 300, {home = opts.home})
+        if not ids then return nil, why end
+        if #ids == 1 then return ids[1] end
+        return nil, #ids == 0 and 'no open transcript' or ('ambiguous: ' .. #ids .. ' sessions for this cwd')
+    end
     if #files ~= 1 then return nil, #files == 0 and 'no open transcript' or 'ambiguous: ' .. #files .. ' open transcripts' end
     local id, header_cwd = discover.header(api, agent, files[1])
     if not id then return nil, 'transcript header unreadable' end
@@ -85,7 +93,7 @@ function M.pass(api, cfg, state, rows, opts)
                                 end
                             end
                         end
-                        if not sid then sid, why = exact_id(api, cfg, opts, agent, proc, cwd) end
+                        if not sid then sid, why = exact_id(api, cfg, opts, agent, proc, cwd, first) end
                     else why = 'cwd unresolved' end
                     if not sid then
                         out.lost = out.lost + 1

@@ -17,6 +17,9 @@ local native = require('rex_agents.native')
 local spool = require('rex_agents.spool')
 local resume = require('rex_agents.resume')
 local pisession = require('rex_agents.pisession')
+local fallback = require('rex_agents.fallback')
+local discover = require('rex_agents.discover')
+local rekey = require('rex_agents.rekey')
 
 local passed, failed = 0, 0
 local function check(name, cond, detail)
@@ -356,6 +359,68 @@ do
     local api4 = fake({['block.method:process:block:p'] = {foreground = {name = 'pi', pid = 6, argv0 = 'pi', cwd = '/tmp'}}})
     local r4 = spool.resolve_pending(api4, cfg4, {{block = 'block:p', session = 's'}}, {dry_run = false})
     check('line with no candidate pane still expires', r4 and r4.dropped == 1, r4 and (r4.kept .. '/' .. r4.dropped))
+end
+
+-- Fallback: codex rollout headers are the evidence when no transcript is held open ---------------------------
+do
+    local home = tmp .. '/cxhome'
+    rex.exec({'/bin/mkdir', '-p', home .. '/.codex/sessions/2026/12/15'})
+    local function rollout(name, sid, cwd)
+        local path = home .. '/.codex/sessions/2026/12/15/' .. name
+        local f = assert(io.open(path, 'w'))
+        f:write('{"timestamp":"2026-12-15T09:00:00Z","type":"session_meta","payload":{"id":"' .. sid ..
+            '","cwd":"' .. cwd .. '"}}\n')
+        f:close()
+        return path
+    end
+    local CX = '/tmp/cx'
+    rollout('a.jsonl', '01a27900-0000-7000-8000-000000000001', CX)
+    local api = fake({})
+    local ids = discover.candidates_since(api, 'codex', CX, 0, {home = home})
+    check('codex rollout header yields its session id',
+        ids and #ids == 1 and ids[1] == '01a27900-0000-7000-8000-000000000001', ids and #ids)
+
+    rollout('b.jsonl', '01a27900-0000-7000-8000-000000000002', CX)
+    local both = discover.candidates_since(api, 'codex', CX, 0, {home = home})
+    check('two rollouts at the same cwd stay candidates (never a pick)', both and #both == 2, both and #both)
+
+    local none = discover.candidates_since(api, 'codex', '/tmp/other', 0, {home = home})
+    check('different cwd matches nothing', none and #none == 0, none and #none)
+
+    local old = rollout('c.jsonl', '01a27900-0000-7000-8000-000000000003', CX)
+    rex.exec({'/usr/bin/touch', '-t', '202001010000', old})
+    local fresh = discover.candidates_since(api, 'codex', CX, os.time() - 3600, {home = home})
+    check('rollouts older than since are excluded', fresh and #fresh == 2, fresh and #fresh)
+
+    -- wiring: fallback.pass uses the scan for a codex pane with no open transcript
+    local saved_open, saved_phys, saved_cands = fallback.open_transcripts, rekey.physical, discover.candidates_since
+    fallback.open_transcripts = function() return {} end
+    rekey.physical = function(_, path) return path end
+    local CXPROC = {foreground = {name = 'codex', pid = 4242, argv0 = 'codex', cwd = CX}}
+    local calls = {
+        ['block.method:process:block:cx'] = CXPROC,
+        ['block.method:program_status'] = NOREC,
+        ['session.list'] = {sessions = {{session_id = 's'}}},
+        ['session.list_blocks'] = {blocks = {{block_id = 'block:cx'}}},
+    }
+    local wapi = fake(calls)
+    local wdb = fresh_db(wapi)
+    discover.candidates_since = function() return {'01a27900-0000-7000-8000-000000000001'} end
+    local wst = fallback.new_state(); wst.seen['block:cx'] = os.time() - 60
+    local res = fallback.pass(wapi, {db = wdb, log = tmp .. '/fb.log', state = tmp .. '/fb'}, wst,
+        {{block = 'block:cx', session = 's'}}, {dry_run = false, home = home})
+    check('codex pane with no open transcript is pinned from the rollout scan', res and res.pinned == 1, res and res.pinned)
+    check('fallback pin carries the codex agent',
+        rows_count(wapi, wdb, "SELECT count(*) FROM pins WHERE block_id='block:cx' AND agent='codex';") == 1)
+
+    local wapi2 = fake(calls)
+    local wdb2 = fresh_db(wapi2)
+    discover.candidates_since = function() return {'01a27900-0000-7000-8000-000000000001', '01a27900-0000-7000-8000-000000000002'} end
+    local wst2 = fallback.new_state(); wst2.seen['block:cx'] = os.time() - 60
+    local res2 = fallback.pass(wapi2, {db = wdb2, log = tmp .. '/fb2.log', state = tmp .. '/fb2'}, wst2,
+        {{block = 'block:cx', session = 's'}}, {dry_run = false, home = home})
+    check('two rollout candidates pin nothing', res2 and res2.pinned == 0, res2 and res2.pinned)
+    fallback.open_transcripts, rekey.physical, discover.candidates_since = saved_open, saved_phys, saved_cands
 end
 
 print(string.format('SUMMARY: %d passed, %d failed', passed, failed))
