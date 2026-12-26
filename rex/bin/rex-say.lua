@@ -78,16 +78,34 @@ if proc and proc.foreground then
 end
 local kind = AGENT[prog] and "agent" or (SHELL[prog] and "shell") or nil
 
-local st, why = "idle", nil
-local ps = bcall("program_status")
-if ps and ps.records then
-  for i = #ps.records, 1, -1 do
-    local rec = ps.records[i]
+-- The root record (no id) is the program's own state; children are sub-tasks. Prefer the root, and
+-- fall back to the first record that carries a state, so an announce hook's idle child record cannot
+-- mask a program that is working.
+local function pick_status(ps)
+  local chosen
+  for _, rec in ipairs((ps and ps.records) or {}) do
     if rec.state and rec.state ~= "" then
-      st = rec.state
-      why = rec.kind
-      break
+      chosen = rec
+      if not rec.id or rec.id == "" then break end
     end
+  end
+  return chosen
+end
+
+local st, why = "idle", nil
+local before = pick_status(bcall("program_status"))
+if before then st, why = before.state, before.kind end
+
+-- Panes run `zsh -lc '<agent>; exec zsh -l'`, so the foreground process is a shell even while an agent
+-- owns the screen. program_status knows better: if it names an agent app (and says it has not exited),
+-- treat the pane as that agent. Otherwise rex-say would read the agent's status bar as typed text,
+-- never press Enter, and a replace would send Ctrl-C into the agent.
+if before and (kind == "shell" or kind == nil) then
+  local app = before.effective_app or before.app
+  if app then app = app:gsub("%-code$", "") end -- program_status says "claude-code", the table says "claude"
+  if app and AGENT[app] and before.state ~= "exited" and before.state ~= "stopped" then
+    kind = "agent"
+    prog = app
   end
 end
 
@@ -313,6 +331,9 @@ end
 
 if stray ~= "" then
   if truthy(a.replace) then
+    if kind == "agent" then
+      fail(string.format("refusing replace on an agent pane: the prompt holds %q, which may be someone's draft", clip(stray)))
+    end
     clear_prompt()
     local after = reread()
     if after and after ~= "" then fail("could not clear the prompt: " .. clip(after)) end
@@ -357,13 +378,8 @@ end
 -- ---------- verify ----------
 rex.sleep(tonumber(a.wait or "") or (do_enter and 0.7 or 0.4))
 
-local ps2 = bcall("program_status")
-local st2 = st
-if ps2 and ps2.records then
-  for i = #ps2.records, 1, -1 do
-    if ps2.records[i].state and ps2.records[i].state ~= "" then st2 = ps2.records[i].state; break end
-  end
-end
+local after = pick_status(bcall("program_status"))
+local st2 = after and after.state or st
 local now = reread()
 
 local verdict, code

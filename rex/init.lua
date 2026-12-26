@@ -6,15 +6,23 @@ package.path = os.getenv("HOME") .. "/.config/rex/lua/?.lua;" .. os.getenv("HOME
 
 -- tmux prefix is ctrl+b; it starts every sequence below, so programs that
 -- use ctrl+b themselves still receive it via this passthrough.
+-- Note: a sequence also hides the client default for its first key, so ctrl+b
+-- no longer means copy mode's scroll-up-one-screen. Use ctrl+u or pageup there.
 rex.bind("ctrl+b>ctrl+b", "pane.send_key", { key = "ctrl+b" })
 
 -- tmux: session switching (~/.config/tmux/tmux.conf:89-92)
 rex.bind("ctrl+b>b", "session.switch")
 rex.bind("ctrl+b>o", "session.switch")
-rex.bind("ctrl+b>shift+p", "session.switch")
 rex.bind("ctrl+p", "client.palette.toggle")
 rex.bind("cmd+p", "client.palette.toggle")
-rex.bind("ctrl+b>p", "client.palette.toggle")
+
+-- tmux: previous/next window (prefix p / n). The palette keeps ctrl+p and
+-- cmd+p, so prefix p is free for its tmux meaning.
+rex.bind("ctrl+b>p", "client.tab.previous")
+rex.bind("ctrl+b>n", "client.tab.next")
+
+-- tmux: new window (~/.config/tmux/tmux.conf:100)
+rex.bind("ctrl+b>c", "client.tab.new")
 
 -- cmd+k focuses the tab filter; shift+cmd+k opens the session switcher.
 rex.bind("cmd+k", "client.sidebar.filter.focus")
@@ -27,6 +35,12 @@ rex.bind("ctrl+b>shift+r", "client.config.reload")
 -- tmux: window and pane management (~/.config/tmux/tmux.conf:98-99)
 rex.bind("ctrl+b>shift+7", "client.tab.close")
 rex.bind("ctrl+b>x", "pane.close")
+
+-- tmux: splits, zoom and rename (prefix % " z ,)
+rex.bind("ctrl+b>shift+5", "pane.split.right")
+rex.bind("ctrl+b>shift+'", "pane.split.down")
+rex.bind("ctrl+b>z", "pane.zoom")
+rex.bind("ctrl+b>,", "pane.rename")
 
 -- tmux: vim-style pane navigation (~/.config/tmux/tmux.conf:105-108)
 rex.bind("ctrl+b>h", "pane.focus", { direction = "left" })
@@ -41,6 +55,8 @@ rex.bind("ctrl+b>up", "pane.focus", { direction = "up" })
 rex.bind("ctrl+b>right", "pane.focus", { direction = "right" })
 
 -- Direct pane navigation
+-- Note: these four chords hide copy mode's shift+cmd+arrow extend-selection
+-- motions. Inside copy mode use v or V then a motion instead.
 rex.bind("shift+cmd+left", "pane.focus", { direction = "left" })
 rex.bind("shift+cmd+down", "pane.focus", { direction = "down" })
 rex.bind("shift+cmd+up", "pane.focus", { direction = "up" })
@@ -51,9 +67,14 @@ rex.bind("shift+cmd+right", "pane.focus", { direction = "right" })
 rex.bind("cmd+w", "pane.close")
 rex.bind("shift+cmd+w", "client.tab.close")
 
--- Copy block ID to clipboard
+-- Open the full list of keys that can follow ctrl+b, on demand.
+rex.bind("ctrl+b>/", "client.key_hints.show")
+
+-- Copy mode: ctrl+b then space, mirroring the tmux prefix habit.
+rex.bind("ctrl+b>space", "pane.copy_mode.enter")
+
+-- Copy block ID to clipboard (shift+cmd+c is left to Rex's copy mode)
 rex.bind("ctrl+b>i", "pane.copy_id")
-rex.bind("shift+cmd+c", "pane.copy_id")
 
 -- Helper to create agent pane
 local function agent_pane(cmd, label)
@@ -66,6 +87,11 @@ local function agent_pane(cmd, label)
     }
   })
 end
+
+-- Claude Code keeps its conversation in the terminal's scrollback so Rex copy
+-- mode and cmd+f can walk it. Fullscreen rendering draws on the alternate
+-- screen, which has none: CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 is set in
+-- ~/.claude/settings.json under env, so every claude launch gets it.
 
 -- Layout: 3 agents (1 large left, 2 stacked right)
 local function layout_3_agents()
@@ -144,8 +170,69 @@ rex.action({
 
 rex.bind("ctrl+b>t", "team_6")
 
--- Fleet mode: exclusive so only 3, 4, or Escape do anything
-rex.mode("fleet", { exclusive = true })
+-- Claude Code team: the same 6-role shape as team_6, with the four agy seats
+-- swapped for Claude Code — coordinator on opus, implementers on sonnet — and
+-- --dangerously-skip-permissions so a dispatched task never stalls on a
+-- permission dialog. The two pi reviewers are unchanged, so the two teams are
+-- directly comparable side by side.
+--
+-- Labels carry a "claude-" prefix on purpose: rex-say resolves labels globally
+-- and fails as ambiguous on a duplicate, so bare impl-1/coordinator would break
+-- inter-agent messaging whenever the agy team is open at the same time.
+local function layout_team_claude()
+  local claude = os.getenv("HOME") .. "/.local/bin/claude"
+  local function impl(n)
+    return agent_pane({ claude, "--model", "sonnet", "--dangerously-skip-permissions" },
+      "claude-impl-" .. n)
+  end
+  local top = rex.layout.horizontal(1 / 3,
+    impl(1),
+    rex.layout.horizontal(0.5, impl(2), impl(3))
+  )
+  local bottom = rex.layout.horizontal(0.5,
+    agent_pane({ "pi", "--model", "openai-codex/gpt-6.1-terra" }, "claude-review-terra"),
+    agent_pane({ "pi", "--model", "mistral/zai-glm-5-3-flash" }, "claude-review-glm")
+  )
+  return rex.layout.vertical(0.55, top, bottom)
+end
+
+rex.action({
+  name = "team_claude_6",
+  title = "Open Team (Claude Code)",
+  run = function(ctx)
+    local result = rex.session.new_window({
+      session_id = ctx.session_id,
+      window_label = "team-claude-6",
+      layout = layout_team_claude(),
+    })
+    if result and result.window_id then
+      rex.call("session.new_layer", {
+        session_id = ctx.session_id,
+        window_id = result.window_id,
+        bounds = { 0.25, 0.30, 0.5, 0.42 },
+        focus = true,
+        layout = agent_pane({
+          os.getenv("HOME") .. "/.local/bin/claude",
+          "--model", "opus",
+          "--dangerously-skip-permissions",
+        }, "claude-coord"),
+      })
+      -- Same briefer as the agy team; team=claude picks that roster.
+      rex.exec.start({
+        os.getenv("HOME") .. "/.local/bin/rex", "do",
+        os.getenv("HOME") .. "/.config/rex/bin/team-brief.lua",
+        "session=" .. ctx.session_id, "window=" .. result.window_id,
+        "team=claude",
+      }, { detach = true })
+    end
+    return result
+  end
+})
+
+rex.bind("ctrl+b>shift+t", "team_claude_6")
+
+-- Agents mode: exclusive so only 3, 4, 6, or Escape do anything
+rex.mode("agents", { exclusive = true })
 
 rex.action({
   name = "agents_3",
@@ -171,12 +258,13 @@ rex.action({
   end
 })
 
--- Ctrl+b 4 enters fleet mode for 1 keypress
-rex.bind("ctrl+b>4", "client.mode.enter", { name = "fleet", once = true })
+-- Ctrl+b a enters agents mode for 1 keypress
+rex.bind("ctrl+b>a", "client.mode.enter", { name = "agents", once = true })
 
--- Choices inside fleet mode
-rex.bind("fleet/3", "agents_3")
-rex.bind("fleet/4", "agents_4")
+-- Choices inside agents mode
+rex.bind("agents/3", "agents_3")
+rex.bind("agents/4", "agents_4")
+rex.bind("agents/6", "team_6")
 
 -- ==========================================
 -- OpenRig Picker (Prefix: Ctrl+b r)
@@ -358,9 +446,10 @@ rex.bind("openrig/1", "openrig_kernel")
 rex.bind("openrig/2", "openrig_review")
 rex.bind("openrig/3", "openrig_dashboard")
 rex.bind("openrig/4", "rig_cockpit")
+rex.bind("openrig/5", "human_inbox")
 
 rex.bind("ctrl+b>r", "openrig_picker")
-rex.bind("ctrl+b>c", "rig_cockpit")
+rex.bind("ctrl+b>shift+c", "rig_cockpit")
 
 require("rex_agents").setup({
   root = os.getenv("HOME") .. "/.config/rex",
@@ -376,7 +465,7 @@ rex.action({
   name = "rename_with_jev",
   title = "Rename windows with Jev",
   run = function(ctx)
-    local script = "/Users/keita/.gemini/antigravity-cli/brain/ed297c29-7f04-4c08-a9d4-42fc9e2fb7ab/scratch/rename_with_jev.py"
+    local script = os.getenv("HOME") .. "/.config/rex/bin/rename_with_jev.py"
     local cmd = 'echo "Renaming windows with Jev..."; echo; '
       .. 'if /opt/homebrew/bin/uv run --with typesafe-sdk "$0"; then echo; echo "Jev rename done"; '
       .. 'else echo; echo "Jev rename FAILED"; fi; sleep 4'
