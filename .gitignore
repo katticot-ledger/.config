@@ -148,3 +148,6 @@ tuios-dashboard/password
 
 # vendored zsh plugins: keep files, drop the nested repo
 zsh/plugins/fzf-tab/.git/
+
+# uv install receipt (per-machine install state)
+uv/
