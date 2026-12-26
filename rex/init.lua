@@ -466,8 +466,16 @@ rex.action({
   title = "Rename windows with Jev",
   run = function(ctx)
     local script = os.getenv("HOME") .. "/.config/rex/bin/rename_with_jev.py"
+    -- uv is per-machine: Homebrew's prefix differs on Apple silicon and Intel,
+    -- and uv's own installer uses ~/.local/bin. Fall back to PATH.
+    local uv = "uv"
+    for _, candidate in ipairs({ "/opt/homebrew/bin/uv", "/usr/local/bin/uv",
+        os.getenv("HOME") .. "/.local/bin/uv" }) do
+      local handle = io.open(candidate, "r")
+      if handle then handle:close(); uv = candidate; break end
+    end
     local cmd = 'echo "Renaming windows with Jev..."; echo; '
-      .. 'if /opt/homebrew/bin/uv run --with typesafe-sdk "$0"; then echo; echo "Jev rename done"; '
+      .. 'if ' .. uv .. ' run --with typesafe-sdk "$0"; then echo; echo "Jev rename done"; '
       .. 'else echo; echo "Jev rename FAILED"; fi; sleep 4'
     return rex.call("session.new_layer", {
       session_id = ctx.session_id,

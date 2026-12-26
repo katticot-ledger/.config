@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# rex-resume / rex-recover: inspects idle Rex panes and resumes their pinned agents
+DB="${REX_AGENTS_DB:-$HOME/.config/rex-agents/pins.db}"
+REX_BIN="${REX_BIN:-$(command -v rex 2>/dev/null || echo "$HOME/.local/bin/rex")}"
+SERVER="${REX_SERVER:-}"
+DRY_RUN=false
+TARGET_BLOCK=""
+TARGET_SESSION="${REX_SESSION:-}"
+
+usage() {
+  cat <<EOF
+Usage: rex-resume [options]
+
+Options:
+  -s, --session ID   Rex session ID (defaults to all or \$REX_SESSION)
+  -b, --block ID     Target specific block ID
+  -n, --dry-run      Print commands without executing
+  -h, --help         Show this help
+EOF
+  exit 0
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s|--session) TARGET_SESSION="$2"; shift 2 ;;
+    -b|--block) TARGET_BLOCK="$2"; shift 2 ;;
+    -n|--dry-run) DRY_RUN=true; shift ;;
+    -h|--help) usage ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+if [ ! -f "$DB" ]; then
+  echo "Error: pins database not found at $DB" >&2
+  exit 1
+fi
+
+REX_CMD=("$REX_BIN")
+if [ -n "$SERVER" ]; then
+  REX_CMD+=("-S" "$SERVER")
+fi
+
+# Collect sessions to scan
+SESSIONS=()
+if [ -n "$TARGET_SESSION" ]; then
+  SESSIONS+=("$TARGET_SESSION")
+else
+  # List all sessions
+  while IFS= read -r sid; do
+    if [ -n "$sid" ]; then SESSIONS+=("$sid"); fi
+  done < <("${REX_CMD[@]}" ls --json 2>/dev/null | jq -r '.sessions[].session_id // empty' || true)
+fi
+
+if [ ${#SESSIONS[@]} -eq 0 ]; then
+  echo "Error: No Rex sessions found" >&2
+  exit 1
+fi
+
+echo "Scanning ${#SESSIONS[@]} session(s) (dry-run: $DRY_RUN)..."
+
+for s_id in "${SESSIONS[@]}"; do
+  # Get all blocks in session via session.view
+  BLOCKS_IN_SESSION=$("${REX_CMD[@]}" api call session.view "{\"session_id\":\"$s_id\"}" 2>/dev/null | jq -r '[.windows[].layers[].blocks[].block_id] | .[]' || true)
+  if [ -z "$BLOCKS_IN_SESSION" ]; then
+    continue
+  fi
+
+  for row in $(sqlite3 -separator "|" "$DB" "SELECT block_id, agent, session_id, cwd, extra_args FROM pins;"); do
+    IFS="|" read -r p_block p_agent p_sess p_cwd p_extra <<< "$row"
+
+    if [ -n "$TARGET_BLOCK" ] && [ "$TARGET_BLOCK" != "$p_block" ]; then
+      continue
+    fi
+
+    # Check if block exists in current session
+    if ! echo "$BLOCKS_IN_SESSION" | grep -Fqx "$p_block"; then
+      continue
+    fi
+
+    # Check foreground process and argv0
+    PROC_INFO=$("${REX_CMD[@]}" api call block.method "{\"session_id\":\"$s_id\",\"block_id\":\"$p_block\",\"method\":\"process\"}" 2>/dev/null || echo "{}")
+    FG_NAME=$(echo "$PROC_INFO" | jq -r '.foreground.name // empty')
+    FG_ARGV0=$(echo "$PROC_INFO" | jq -r '.foreground.argv0 // empty')
+    
+    # If foreground process is an agent, skip
+    case "$FG_NAME|$FG_ARGV0" in
+      *claude*|*codex*|*pi*|*agy*|*antigravity*|*opencode*|*node*|*bun*)
+        echo "Block $p_block in $s_id already running ($FG_NAME / $FG_ARGV0); skipping."
+        continue
+        ;;
+    esac
+
+    # Only treat as candidate if foreground is an interactive shell
+    case "$FG_NAME" in
+      fish|bash|zsh|sh)
+        ;;
+      *)
+        echo "Block $p_block in $s_id has non-shell process ($FG_NAME); skipping."
+        continue
+        ;;
+    esac
+
+    # Build resume command based on agent
+    RESUME_CMD=""
+    case "$p_agent" in
+      pi)
+        RESUME_CMD="cd -- '$p_cwd' && exec pi --session '$p_sess' $p_extra"
+        ;;
+      claude)
+        RESUME_CMD="cd -- '$p_cwd' && exec claude --resume '$p_sess' $p_extra"
+        ;;
+      codex)
+        RESUME_CMD="cd -- '$p_cwd' && exec codex resume '$p_sess' $p_extra"
+        ;;
+      antigravity|agy)
+        RESUME_CMD="cd -- '$p_cwd' && exec agy --conversation '$p_sess' $p_extra"
+        ;;
+      opencode)
+        RESUME_CMD="cd -- '$p_cwd' && exec opencode --session '$p_sess' $p_extra"
+        ;;
+      *)
+        echo "Unknown agent: $p_agent for block $p_block" >&2
+        continue
+        ;;
+    esac
+
+    echo "Found candidate: session=$s_id block=$p_block agent=$p_agent shell=$FG_NAME"
+    echo "  Target dir: $p_cwd"
+    echo "  Command:    $RESUME_CMD"
+
+    if [ "$DRY_RUN" = false ]; then
+      echo "  -> Injecting command into block..."
+      "${REX_CMD[@]}" send -s "$s_id" -b "$p_block" "$RESUME_CMD"
+      "${REX_CMD[@]}" send-key -s "$s_id" -b "$p_block" enter
+      sqlite3 "$DB" "INSERT INTO events (ts, kind, block_id, detail) VALUES (datetime('now'), 'inject', '$p_block', 'rex-resume manual');" 2>/dev/null || true
+    fi
+  done
+done
+
+echo "Done."
