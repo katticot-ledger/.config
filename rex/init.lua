@@ -460,35 +460,59 @@ require("rex_agents").setup({
   allow_inject = true,
 })
 
--- Rename windows via Jev (ctrl+b then shift+j), shown in a floating popup
-rex.action({
-  name = "rename_with_jev",
-  title = "Rename windows with Jev",
-  run = function(ctx)
-    local script = os.getenv("HOME") .. "/.config/rex/bin/rename_with_jev.py"
-    -- uv is per-machine: Homebrew's prefix differs on Apple silicon and Intel,
-    -- and uv's own installer uses ~/.local/bin. Fall back to PATH.
-    local uv = "uv"
-    for _, candidate in ipairs({ "/opt/homebrew/bin/uv", "/usr/local/bin/uv",
-        os.getenv("HOME") .. "/.local/bin/uv" }) do
-      local handle = io.open(candidate, "r")
-      if handle then handle:close(); uv = candidate; break end
-    end
-    local cmd = 'echo "Renaming windows with Jev..."; echo; '
-      .. 'if ' .. uv .. ' run --with typesafe-sdk "$0"; then echo; echo "Jev rename done"; '
-      .. 'else echo; echo "Jev rename FAILED"; fi; sleep 4'
-    return rex.call("session.new_layer", {
-      session_id = ctx.session_id,
-      bounds = { 0.15, 0.15, 0.7, 0.7 },
-      focus = true,
-      layout = rex.layout.block({
-        flavor = "com.superlogical.terminal.shell",
-        label = "jev-rename",
-        options = { command = { "sh", "-c", cmd, script } },
-      }),
-    })
+-- Jev needs an API key, and a machine supplies it however it can: the
+-- environment, the pass store this config syncs with, or 1Password's CLI.
+-- Only existence is checked here: init.lua loads before the server accepts
+-- connections, so a gate must not run a process (io.popen is unavailable, and
+-- an exec would delay readiness). bin/rename_with_jev.py resolves the value.
+local function jev_key_available()
+  local value = os.getenv("TYPESAFE_API_KEY")
+  if value and value ~= "" then return true end
+  local home = os.getenv("HOME")
+  -- pass keeps the entry as an encrypted file; 1Password keeps its account
+  -- list in ~/.config/op/config. The op binary alone proves nothing: without
+  -- an account it cannot read anything.
+  for _, path in ipairs({ home .. "/.password-store/typesafe/api-key.gpg",
+      home .. "/.config/op/config" }) do
+    local handle = io.open(path, "r")
+    if handle then handle:close(); return true end
   end
-})
+  return false
+end
 
-rex.bind("ctrl+b>shift+j", "rename_with_jev")
+-- Rename windows via Jev (ctrl+b then shift+j), shown in a floating popup.
+-- Registered only where a key source exists: a machine without one gets no
+-- action and no binding, rather than a popup that dies after four seconds.
+if jev_key_available() then
+  rex.action({
+    name = "rename_with_jev",
+    title = "Rename windows with Jev",
+    run = function(ctx)
+      local script = os.getenv("HOME") .. "/.config/rex/bin/rename_with_jev.py"
+      -- uv is per-machine: Homebrew's prefix differs on Apple silicon and Intel,
+      -- and uv's own installer uses ~/.local/bin. Fall back to PATH.
+      local uv = "uv"
+      for _, candidate in ipairs({ "/opt/homebrew/bin/uv", "/usr/local/bin/uv",
+          os.getenv("HOME") .. "/.local/bin/uv" }) do
+        local handle = io.open(candidate, "r")
+        if handle then handle:close(); uv = candidate; break end
+      end
+      local cmd = 'echo "Renaming windows with Jev..."; echo; '
+        .. 'if ' .. uv .. ' run --with typesafe-sdk "$0"; then echo; echo "Jev rename done"; '
+        .. 'else echo; echo "Jev rename FAILED"; fi; sleep 4'
+      return rex.call("session.new_layer", {
+        session_id = ctx.session_id,
+        bounds = { 0.15, 0.15, 0.7, 0.7 },
+        focus = true,
+        layout = rex.layout.block({
+          flavor = "com.superlogical.terminal.shell",
+          label = "jev-rename",
+          options = { command = { "sh", "-c", cmd, script } },
+        }),
+      })
+    end
+  })
+
+  rex.bind("ctrl+b>shift+j", "rename_with_jev")
+end
 

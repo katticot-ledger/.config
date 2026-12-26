@@ -10,7 +10,7 @@ local M = {}
 -- argv: $1 root $2 endpoint $3 rex $4 log $5 state $6 db $7 allow_live_db. $$ is the launcher pid (owner_pid).
 -- Exit reasons written by the daemon in $state/plugin.exit: busy/refused = stop, anything else = restart.
 M.SCRIPT = [[
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 root=$1; ep=$2; rex=$3; log=$4; state=$5; db=$6; live=$7; dry=${8:-true}; inject=${9:-false}
 # The server that spawned us may stop: a dead stdout/stderr pipe would SIGPIPE the daemon (exit 141).
 exec </dev/null >/dev/null 2>&1

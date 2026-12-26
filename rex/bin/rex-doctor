@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# rex-doctor — what this machine can and cannot run of ~/.config/rex.
+# Read-only and never prompts: it resolves each requirement the way init.lua and
+# bin/ do, and names the install that fixes a MISSING row. Core rows set the exit
+# status; optional rows are informational. Run it after cloning this repo onto a
+# new machine, and after any tool install, to see what a config carries with it.
+set -uo pipefail
+
+hard_fail=0
+printf '%-16s %-8s %s\n' ITEM STATE DETAIL
+
+# row <label> <hard yes|no> <detail> <test command...>
+row() {
+  local label=$1 hard=$2 detail=$3; shift 3
+  if "$@" >/dev/null 2>&1; then
+    printf '%-16s %-8s %s\n' "$label" ok "$detail"
+  else
+    printf '%-16s %-8s %s\n' "$label" MISSING "$detail"
+    [ "$hard" = yes ] && hard_fail=1
+  fi
+  return 0
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+row rex        yes "rex client: $([ -x "$HOME/.local/bin/rex" ] && echo "~/.local/bin/rex" || echo none)" \
+                 test -x "$HOME/.local/bin/rex"
+row config     yes "init.lua ($(wc -l <"$HOME/.config/rex/init.lua" 2>/dev/null | tr -d ' ' || echo 0) lines)" \
+                 test -s "$HOME/.config/rex/init.lua"
+row resume     yes "bin/rex-recover (agent auto-resume entry point)" \
+                 test -x "$HOME/.config/rex/bin/rex-recover"
+row rex-say    no  "inter-agent messaging; symlink ~/.local/bin/rex-say -> ~/.config/rex/bin/rex-say" \
+                 have rex-say
+
+# The API key: env, then the pass store this config syncs with, then 1Password.
+key_src="none"
+if [ -n "${TYPESAFE_API_KEY:-}" ]; then
+  key_src="environment"
+elif [ -f "$HOME/.password-store/typesafe/api-key.gpg" ] && have pass; then
+  key_src="pass store"
+elif have op && op whoami >/dev/null 2>&1; then
+  key_src="1Password CLI"
+fi
+if [ "$key_src" != none ]; then
+  printf '%-16s %-8s %s\n' "jev key" ok "source: $key_src"
+else
+  printf '%-16s %-8s %s\n' "jev key" MISSING "no TYPESAFE_API_KEY, no pass entry, 1Password CLI not signed in; the Jev action stays unregistered"
+fi
+
+row uv         no  "rename_with_jev runs 'uv run --with typesafe-sdk'; brew install uv, or uv's installer" \
+                 sh -c 'for p in /opt/homebrew/bin/uv /usr/local/bin/uv "$HOME/.local/bin/uv"; do [ -r "$p" ] && exit 0; done; command -v uv >/dev/null 2>&1'
+
+for agent in claude codex pi agy; do
+  row "$agent" no "agent pane layouts (team_6, agents)" have "$agent"
+done
+
+row pins       no  "agent auto-resume pin database" \
+                 test -s "$HOME/.config/rex-agents/pins.db"
+
+# Rust toolchain env snippets are sourced by fish/conf.d only when present.
+printf '%-16s %-8s %s\n' "brew prefix" -- \
+  "$( [ "$(uname -m)" = arm64 ] && echo /opt/homebrew || echo '/usr/local (Intel)' )"
+
+if [ "$hard_fail" -eq 0 ]; then
+  printf '\ncore ok: rex, config and the resume entry point are in place.\n'
+else
+  printf '\ncore MISSING: install the rows above before relying on this config here.\n'
+fi
+exit "$hard_fail"

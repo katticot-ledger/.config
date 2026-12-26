@@ -1,15 +1,28 @@
 import os
 import re
 import json
+import getpass
 import subprocess
 from typesafe_sdk import TypeSafeClient, Choice, Noul
 
+USER = re.escape(getpass.getuser())
+
 def get_api_key():
-    try:
-        out = subprocess.check_output(["pass", "show", "typesafe/api-key"], stderr=subprocess.DEVNULL)
-        return out.decode().strip()
-    except Exception as e:
-        raise RuntimeError("Failed to retrieve typesafe api-key from pass") from e
+    """Env first, then whichever secret store this machine has."""
+    key = os.environ.get("TYPESAFE_API_KEY", "").strip()
+    if key:
+        return key
+    for cmd in (["pass", "show", "typesafe/api-key"],
+                ["op", "read", "op://Private/Typesafe/api-key"]):
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
+        except Exception:
+            continue
+        value = out.decode().strip()
+        if value:
+            return value
+    raise RuntimeError(
+        "no typesafe api-key: set TYPESAFE_API_KEY, or store it in pass or 1Password")
 
 def run_cmd(cmd):
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -25,7 +38,7 @@ def extract_candidates_for_window(session_label, window_label, capture_text):
     lower = capture_text.lower()
     
     # 1. Idle or interactive shell
-    if "last login:" in lower or re.search(r'\[i\]\s+keita@.*>\s*$', lower):
+    if "last login:" in lower or re.search(r'\[i\]\s+' + USER + r'@.*>\s*$', lower):
         candidates["terminal-shell"] = "An interactive shell prompt waiting for user commands"
         candidates["rex-config-shell"] = "Shell window in ~/.config/rex for Rex multiplexer settings"
 
