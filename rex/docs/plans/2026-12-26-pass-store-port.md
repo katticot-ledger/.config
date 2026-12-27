@@ -59,8 +59,10 @@ Each of these cost real time to discover; none is obvious from the error message
 
 ## Residual, by design
 
-- The store still lists a second recipient whose secret key exists on no machine; entries
-  stay readable through the live key, and git history keeps the old ciphertext.
+- The store used to list a second recipient whose secret key existed on no machine. Trimmed
+  to the live key on 2026-12-26 with `pass init`, after tagging the store
+  `pre-reencrypt-20261226` so the old ciphertext (and any future recovery with that key)
+  stays reachable in history. All 41 entries re-decrypted on both machines afterwards.
 - The laptop holds a copy of the store key. A laptop-owned key added to `.gpg-id` is the
   tidier long-term shape, at the cost of one re-encrypt.
 - `~/.local/bin/getopt` now shadows BSD getopt for that user, for pass's sake.
